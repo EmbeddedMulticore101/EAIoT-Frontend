@@ -65,18 +65,6 @@ Python packages are listed in `requirements.txt`:
 - `onnxruntime`
 - `onnxsim`
 
-The C export step also requires the external `onnx2c` executable. This is **not** installed by `pip install -r requirements.txt`. Build or install `onnx2c` separately, then either add it to your `PATH` or pass its path with:
-
-```bash
---onnx2c-executable path/to/onnx2c
-```
-
-The default expected path is:
-
-```text
-./onnx2c/build/onnx2c
-```
-
 ---
 
 ## Installation
@@ -87,6 +75,17 @@ First clone the repository:
 git clone https://github.com/EmbeddedMulticore101/EAIoT-Frontend.git
 cd EAIoT-Frontend
 git submodule update --init
+```
+
+The C export step also requires the external `onnx2c` executable. This is **not** installed by `pip install -r requirements.txt`. Make sure `onnx2c` is included by submodule update --init or clone it separately:
+```bash
+git clone https://github.com/EmbeddedMulticore101/onnx2c.git
+```
+
+The default expected path is:
+
+```text
+./onnx2c/build/onnx2c
 ```
 
 then create and activate a virtual environment:
