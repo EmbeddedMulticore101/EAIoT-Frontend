@@ -1,0 +1,3 @@
+[submodule "onnx2c"]
+	path = onnx2c
+	url = https://github.com/EmbeddedMulticore101/onnx2c.git
