@@ -102,12 +102,15 @@ For GPU/CUDA support, install the correct PyTorch and TorchVision build for your
 
 ## Quick start
 First clone the repository:
+```bash
 git clone https://github.com/EmbeddedMulticore101/EAIoT-Frontend.git
 cd EAIoT-Frontend
 git submodule update --init
-
+```
 For using the graphical user interface run below:
+```bash
 python launch_gui.py
+```
 
 otherwise, for command line interface, read the rest:
 
