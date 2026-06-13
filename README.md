@@ -81,7 +81,15 @@ The default expected path is:
 
 ## Installation
 
-Clone or unzip the project, then create and activate a virtual environment:
+Clone the project:
+First clone the repository:
+```bash
+git clone https://github.com/EmbeddedMulticore101/EAIoT-Frontend.git
+cd EAIoT-Frontend
+git submodule update --init
+```
+
+then create and activate a virtual environment:
 
 ```bash
 python -m venv .venv
@@ -101,12 +109,6 @@ For GPU/CUDA support, install the correct PyTorch and TorchVision build for your
 ---
 
 ## Quick start
-First clone the repository:
-```bash
-git clone https://github.com/EmbeddedMulticore101/EAIoT-Frontend.git
-cd EAIoT-Frontend
-git submodule update --init
-```
 For using the graphical user interface run below:
 ```bash
 python launch_gui.py
