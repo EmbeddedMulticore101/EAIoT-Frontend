@@ -109,7 +109,7 @@ For GPU/CUDA support, install the correct PyTorch and TorchVision build for your
 
 ## Quick start
 
-otherwise, for command line interface, read the rest:
+Command line infterface
 
 ### Train the built-in MNIST CNN and export ONNX
 
