@@ -163,6 +163,7 @@ def _load_dataloaders(args: argparse.Namespace):
         raise AttributeError(f"Dataset source for {dataset_name} must define a get_dataloaders() function")
 
     common_kwargs = {
+        'root': args.data_path,
         'train_batch_size': args.batch_size,
         'test_batch_size': args.test_batch_size,
         'batch_size': args.batch_size,
@@ -691,7 +692,7 @@ def parse_args() -> argparse.Namespace:
                         help='Path to a Python file containing a custom model with a get_model() function.')
     parser.add_argument('--dataset-file', type=str,
                         help='Path to a Python file containing a custom dataset loader with a get_dataloaders() function.')
-
+    parser.add_argument('--data-path', type=str, default='./data', help='Absolute path to the data directory')
     # Training control.
     parser.add_argument('--train', type=str2bool, default=True,
                         help='If false, skip training and load existing model weights.')
