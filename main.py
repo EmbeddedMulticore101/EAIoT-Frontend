@@ -492,7 +492,7 @@ def run_export_onnx(pt_path: str, model_file: str, dataset_file: str, args: argp
     if dummy_input is None:
         raise ValueError("Could not infer dummy input for ONNX export. Provide get_dummy_input() or a dataset.")
 
-    from quantization import export_to_onnx
+    from converters.export_onnx import export_to_onnx
 
     checkpoint_stem = _checkpoint_stem(pt_path)
     output_path = os.path.join(args.output_dir, f"{checkpoint_stem}.onnx")
