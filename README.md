@@ -108,10 +108,6 @@ For GPU/CUDA support, install the correct PyTorch and TorchVision build for your
 ---
 
 ## Quick start
-For using the graphical user interface run below:
-```bash
-python launch_gui.py
-```
 
 otherwise, for command line interface, read the rest:
 

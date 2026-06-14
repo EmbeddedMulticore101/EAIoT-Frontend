@@ -14,5 +14,5 @@ onnxscript>=0.5
 onnxsim>=0.4
 onnxslim>=0.1
 optimum-onnx>=0.1.0
-PySide6>=6.11
+
 
