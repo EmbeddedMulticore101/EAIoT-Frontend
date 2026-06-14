@@ -624,7 +624,6 @@ def get_calibration_loader(batch_size=1):
 
 The `quantization/quantizer.py` module contains:
 
-- `export_to_onnx(...)`
 - `quantize_model(...)`
 - `GenericCalibrationDataReader`
 
