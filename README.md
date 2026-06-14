@@ -69,8 +69,7 @@ Python packages are listed in `requirements.txt`:
 
 ## Installation
 
-Clone the project:
-First clone the repository:
+Clone the repository:
 ```bash
 git clone https://github.com/EmbeddedMulticore101/EAIoT-Frontend.git
 cd EAIoT-Frontend
