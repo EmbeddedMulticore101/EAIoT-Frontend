@@ -31,6 +31,7 @@ from pruning import (
     validate_pruning_config,
 )
 from trainers import train_model, evaluate_classification, evaluate_regression
+from converters.export_onnx import export_to_onnx
 
 
 def str2bool(v):
@@ -492,8 +493,6 @@ def run_export_onnx(pt_path: str, model_file: str, dataset_file: str, args: argp
     if dummy_input is None:
         raise ValueError("Could not infer dummy input for ONNX export. Provide get_dummy_input() or a dataset.")
 
-    from converters.export_onnx import export_to_onnx
-
     checkpoint_stem = _checkpoint_stem(pt_path)
     output_path = os.path.join(args.output_dir, f"{checkpoint_stem}.onnx")
     export_to_onnx(model, dummy_input.to(device), output_path, opset_version=14)
@@ -665,8 +664,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
         print(f"Test mean squared error: {metric:.6f}")
 
     model = replace_lstm_with_linear(model).to(device)
-
-    from quantization import export_to_onnx
 
     onnx_path = os.path.join(args.output_dir, f"{artifact_name}.onnx")
     export_to_onnx(model, dummy_input.to(device), onnx_path)
