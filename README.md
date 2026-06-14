@@ -80,6 +80,7 @@ The C export step also requires the external `onnx2c` executable. This is **not*
 ```bash
 git clone https://github.com/EmbeddedMulticore101/onnx2c.git
 ```
+inside onnx2c, follow its README.md to clone its submodules completely.
 
 The default expected path is:
 
