@@ -52,8 +52,8 @@ class SineWaveDataset(Dataset):
         # Reshape to (seq_len, 1) as required by LSTM (batch_first=False)
         return seq.unsqueeze(-1), target.unsqueeze(-1)
 
-def get_dataloaders(seq_len: int = 12, total_length: int = 240000, train_ratio: float = 0.8,
-                    batch_size: int = 16, noise_std: float = 0.0, shuffle: bool = True,
+def get_dataloaders(seq_len: int = 12, total_length: int = 2400000, train_ratio: float = 0.8,
+                    batch_size: int = 16, noise_std: float = 0.05, shuffle: bool = True,
                     num_workers: int = 0) -> Tuple[DataLoader, DataLoader]:
     """Return training and testing dataloaders for the sine wave dataset.
 
@@ -68,8 +68,8 @@ def get_dataloaders(seq_len: int = 12, total_length: int = 240000, train_ratio: 
     test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
     return train_loader, test_loader
 
-def get_calibration_loader(seq_len: int = 12, total_length: int = 240000, num_samples: int = 20000,
-                           batch_size: int = 1, noise_std: float = 0.0, num_workers: int = 0) -> DataLoader:
+def get_calibration_loader(seq_len: int = 12, total_length: int = 2400000, num_samples: int = 200000,
+                           batch_size: int = 1, noise_std: float = 0.05, num_workers: int = 0) -> DataLoader:
     """Return a calibration loader for static quantisation.
 
     A subset of the sine wave sequence is used for calibration.  Note that
