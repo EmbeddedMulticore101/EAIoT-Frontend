@@ -667,6 +667,324 @@ build/
 The exact filenames depend on the model filename, loaded checkpoint stem, pruning mode, quantization mode, selected ONNX file, and selected output directory.
 
 ---
+## Test
+
+`test.py` compares an FP32 ONNX model with its quantized ONNX version by running the same test samples through both models.
+### Basic usage
+
+```bash
+python test.py \
+  --fp32-model build/model.onnx \
+  --quantized-model build/model_quant.onnx \
+  --dataset-file datasets/my_dataset.py
+```
+
+By default, the script:
+
+- Automatically detects classification or regression
+- Tests 10 samples
+- Prints 10 per-sample comparisons
+- Uses an absolute tolerance of `1e-5`
+- Uses a relative tolerance of `1e-3`
+
+### Classification example
+
+```bash
+python test.py \
+  --fp32-model build/mnist_cnn.onnx \
+  --quantized-model build/mnist_cnn_quant.onnx \
+  --dataset-file datasets/mnist.py \
+  --task classification \
+  --num-samples 20
+```
+
+For classification models, the summary includes:
+
+- FP32 predicted class
+- Quantized predicted class
+- Prediction agreement rate
+- FP32 accuracy, when labels are available
+- Quantized accuracy, when labels are available
+- Maximum softmax probability for each model
+
+### Regression example
+
+```bash
+python test.py \
+  --fp32-model build/sine_lstm.onnx \
+  --quantized-model build/sine_lstm_quant.onnx \
+  --dataset-file datasets/sine.py \
+  --task regression \
+  --num-samples 50 \
+  --seq-len 12
+```
+
+For regression models, the summary can include:
+
+- FP32 target MAE and MSE
+- Quantized target MAE and MSE
+- Numerical differences between model outputs
+
+Target metrics are reported only when the dataset supplies targets with shapes compatible with the model output.
+
+### Dataset file requirements
+
+The file passed through `--dataset-file` must define a function named:
+
+```python
+def get_dataloaders(...):
+    return train_loader, test_loader
+```
+
+The tester uses the second returned object as the test loader.
+
+It attempts to pass these arguments when supported by the function:
+
+```python
+train_batch_size=1
+test_batch_size=1
+batch_size=1
+seq_len=<value from --seq-len>
+```
+
+Unsupported arguments are ignored automatically.
+
+A test loader may return batches in any of these forms:
+
+```python
+inputs, targets
+```
+
+```python
+{"input": inputs, "target": targets}
+```
+
+```python
+inputs
+```
+
+Recognized dictionary input keys are:
+
+- `input`
+- `inputs`
+- `x`
+- `data`
+
+Recognized target keys are:
+
+- `target`
+- `targets`
+- `y`
+- `label`
+- `labels`
+
+The script extracts individual samples and keeps a batch dimension of one for ONNX inference.
+
+### Passing custom dataset arguments
+
+Use `--dataset-arg KEY=VALUE` to pass extra values to `get_dataloaders()`.
+
+The option may be repeated:
+
+```bash
+python test.py \
+  --fp32-model build/model.onnx \
+  --quantized-model build/model_quant.onnx \
+  --dataset-file datasets/my_dataset.py \
+  --dataset-arg download=false \
+  --dataset-arg data_dir='"./data"' \
+  --dataset-arg normalize=true
+```
+
+Values are parsed as JSON when possible. This means:
+
+- `true` and `false` become Boolean values
+- Numbers become numeric values
+- Quoted text becomes a string
+- Unquoted text is passed as a string when JSON parsing fails
+
+### Controlling displayed samples
+
+Test 100 samples but print only the first 5:
+
+```bash
+python test.py \
+  --fp32-model build/model.onnx \
+  --quantized-model build/model_quant.onnx \
+  --dataset-file datasets/my_dataset.py \
+  --num-samples 100 \
+  --show-samples 5
+```
+
+Limit the number of output values displayed per sample:
+
+```bash
+--max-output-values 5
+```
+
+This only affects terminal output. All output values are still used in the comparison and included in JSON results.
+
+### Tolerances
+
+Each sample is checked with:
+
+```python
+numpy.allclose(fp32_output, quantized_output, rtol=rtol, atol=atol)
+```
+
+Configure the tolerances with:
+
+```bash
+python test.py \
+  --fp32-model build/model.onnx \
+  --quantized-model build/model_quant.onnx \
+  --dataset-file datasets/my_dataset.py \
+  --atol 1e-4 \
+  --rtol 1e-2
+```
+
+Quantized outputs are not normally bit-for-bit identical to FP32 outputs. Choose tolerances based on the model, output range, and acceptable quality loss.
+
+### Saving JSON results
+
+```bash
+python test.py \
+  --fp32-model build/model.onnx \
+  --quantized-model build/model_quant.onnx \
+  --dataset-file datasets/my_dataset.py \
+  --num-samples 100 \
+  --output-json build/comparison.json
+```
+
+The JSON file contains:
+
+```json
+{
+  "summary": {
+    "task": "classification",
+    "samples": 100,
+    "output_mae": 0.0012,
+    "prediction_agreement": 0.99
+  },
+  "samples": [
+    {
+      "index": 0,
+      "fp32_output": [],
+      "quantized_output": [],
+      "within_tolerance": true
+    }
+  ]
+}
+```
+
+The exact fields depend on whether the task is classification or regression and whether targets are available.
+
+### CI and automated validation
+
+Fail with exit code `1` when any output exceeds the configured tolerance:
+
+```bash
+python test.py \
+  --fp32-model build/model.onnx \
+  --quantized-model build/model_quant.onnx \
+  --dataset-file datasets/my_dataset.py \
+  --fail-on-output-mismatch
+```
+
+For classification, fail when any predicted class changes:
+
+```bash
+python test.py \
+  --fp32-model build/model.onnx \
+  --quantized-model build/model_quant.onnx \
+  --dataset-file datasets/my_dataset.py \
+  --task classification \
+  --fail-on-prediction-change
+```
+
+Both checks can be enabled together:
+
+```bash
+python test.py \
+  --fp32-model build/model.onnx \
+  --quantized-model build/model_quant.onnx \
+  --dataset-file datasets/my_dataset.py \
+  --task classification \
+  --num-samples 100 \
+  --atol 1e-4 \
+  --rtol 1e-2 \
+  --fail-on-output-mismatch \
+  --fail-on-prediction-change \
+  --output-json build/comparison.json
+```
+
+### Command-line options
+
+| Option | Description | Default |
+|---|---|---:|
+| `--fp32-model` | Path to the FP32 ONNX model | Required |
+| `--quantized-model` | Path to the quantized ONNX model | Required |
+| `--quant-model` | Alias for `--quantized-model` | — |
+| `--dataset-file` | Python dataset module containing `get_dataloaders()` | Required |
+| `--task` | `auto`, `classification`, or `regression` | `auto` |
+| `--num-samples` | Number of test samples to compare | `10` |
+| `--show-samples` | Number of per-sample results to print | `10` |
+| `--max-output-values` | Maximum values printed from each output | `10` |
+| `--seq-len` | Sequence length passed to compatible datasets | `12` |
+| `--dataset-arg` | Extra `KEY=VALUE` argument for the dataset loader | None |
+| `--atol` | Absolute comparison tolerance | `1e-5` |
+| `--rtol` | Relative comparison tolerance | `1e-3` |
+| `--fail-on-output-mismatch` | Exit with status `1` when an output exceeds tolerance | Disabled |
+| `--fail-on-prediction-change` | Exit with status `1` when a class prediction changes | Disabled |
+| `--output-json` | Path for detailed JSON results | None |
+
+Display the built-in help page with:
+
+```bash
+python test.py --help
+```
+
+### Reported numerical metrics
+
+#### Output MAE
+
+The average absolute difference between all FP32 and quantized output values.
+
+Lower is better.
+
+#### Output RMSE
+
+The root mean square difference between outputs. It gives larger errors more weight than MAE.
+
+Lower is better.
+
+#### Maximum absolute difference
+
+The largest individual absolute output difference observed across all tested samples.
+
+Lower is better.
+
+#### Relative L2 error
+
+The L2 norm of the output difference divided by the L2 norm of the FP32 output.
+
+Lower is better.
+
+#### Cosine similarity
+
+Measures whether the FP32 and quantized output vectors point in the same direction.
+
+A value near `1.0` indicates very similar output direction.
+
+#### Samples within tolerance
+
+The percentage of samples whose complete output passed the configured `numpy.allclose()` check.
+
+#### Prediction agreement
+
+For classification, the percentage of samples for which FP32 and quantized models selected the same class.
+
+---
 
 ## Troubleshooting
 
