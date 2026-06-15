@@ -331,6 +331,7 @@ def _convert_onnx_to_c(args: argparse.Namespace, onnx_to_use: str, test_loader=N
         f"Saved one test input sample to {written_path} "
         f"with shape {input_shape} and dtype {input_dtype}"
     )
+    return input_bin_path
 
 
 def _validate_args(args: argparse.Namespace) -> None:
@@ -523,6 +524,8 @@ def run_quantization(onnx_path: str, quant_type: str, dataset_file: str, args: a
     output_path = _quantize_onnx_if_requested(args, onnx_path, artifact_name, calib_loader)
     return output_path
 
+def run_build(c_path, model_name, input_path):
+    return f"source <vivado path> \n make add-model MODEL_C={c_path} MODEL_NAME={model_name} INPUT_BIN={input_path} \n make all \n make deploy \n make host"
 
 def run_convert_c(onnx_path: str, model_file: str, dataset_file: str, args: argparse.Namespace) -> str:
     """Converts an ONNX representation into C code utilizing onnx2c."""
@@ -538,13 +541,16 @@ def run_convert_c(onnx_path: str, model_file: str, dataset_file: str, args: argp
     if dataset_file:
         _, test_loader, _, dataset_name = _load_dataloaders(args)
 
-    _convert_onnx_to_c(args, onnx_path, test_loader=test_loader, dataset_name=dataset_name)
+    input_bin_path =_convert_onnx_to_c(args, onnx_path, test_loader=test_loader, dataset_name=dataset_name)
 
     onnx_name = os.path.splitext(os.path.basename(onnx_path))[0]
     output_path = getattr(args, 'c_output_path', None) or os.path.join(args.output_dir, f"{onnx_name}.c")
     
     print(f"C conversion complete. Saved to {output_path}")
-    return output_path
+    commands = run_build(output_path, model_file, input_bin_path)
+    print("follow README of backend repository or run below commands in command line or terminal in the specified order to run hardware codes, inside backend directory:")
+    print(commands)
+    return {'out': output_path, 'name': model_file, 'input': input_bin_path}
 
 
 def run_pipeline(args: argparse.Namespace) -> None:
