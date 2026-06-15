@@ -547,10 +547,12 @@ def run_convert_c(onnx_path: str, model_file: str, dataset_file: str, args: argp
     output_path = getattr(args, 'c_output_path', None) or os.path.join(args.output_dir, f"{onnx_name}.c")
     
     print(f"C conversion complete. Saved to {output_path}")
-    commands = run_build(output_path, model_file, input_bin_path)
-    print("follow README of backend repository or run below commands in command line or terminal in the specified order to run hardware codes, inside backend directory:")
+    output_path = os.path.abspath(output_path)
+    input_bin_path = os.path.abspath(input_bin_path)
+    commands = run_build(output_path, onnx_name, input_bin_path)
+    print("Follow README of backend repository or run below commands in command line or terminal in the specified order to run hardware codes, inside backend directory:")
     print(commands)
-    return {'out': output_path, 'name': model_file, 'input': input_bin_path}
+    return {'out': output_path, 'name': onnx_name, 'input': input_bin_path}
 
 
 def run_pipeline(args: argparse.Namespace) -> None:
