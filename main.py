@@ -525,7 +525,7 @@ def run_quantization(onnx_path: str, quant_type: str, dataset_file: str, args: a
     return output_path
 
 def run_build(c_path, model_name, input_path):
-    return f"source <vivado path> \n make add-model MODEL_C={c_path} MODEL_NAME={model_name} INPUT_BIN={input_path} \n make all \n make deploy \n make host"
+    return f"source <vivado path> \n make add-model MODEL_C={c_path} MODEL_NAME={model_name.upper()} INPUT_BIN={input_path} \n make all \n make deploy \n make host"
 
 def run_convert_c(onnx_path: str, model_file: str, dataset_file: str, args: argparse.Namespace) -> str:
     """Converts an ONNX representation into C code utilizing onnx2c."""
