@@ -114,6 +114,8 @@ def quantize_model(onnx_model_path: str, output_model_path: str, calibration_loa
             onnx_model_path,
             output_model_path,
             weight_type=wt,
+            op_types_to_quantize=["MatMul", "Gemm"],
+            per_channel=False
         )
     else:
         # Perform static quantisation; first prepare the model
