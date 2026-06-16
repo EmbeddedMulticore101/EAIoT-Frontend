@@ -552,7 +552,7 @@ def run_convert_c(onnx_path: str, model_file: str, dataset_file: str, args: argp
     commands = run_build(output_path, onnx_name, input_bin_path)
     print("Follow README of backend repository or run below commands in command line or terminal in the specified order to run hardware codes, inside backend directory:")
     print(commands)
-    return {'out': output_path, 'name': onnx_name, 'input': input_bin_path}
+    return {'out': output_path, 'name': onnx_name.upper(), 'input': input_bin_path}
 
 
 def run_pipeline(args: argparse.Namespace) -> None:
