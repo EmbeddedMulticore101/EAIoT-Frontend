@@ -57,7 +57,7 @@ def train_model(model: nn.Module, train_loader: DataLoader, criterion: Callable[
             # If targets have an extra dimension (e.g. (batch,1)), squeeze it
             if targets.dim() > 1 and targets.size(-1) == 1:
                 targets = targets.squeeze(-1)
-            loss = criterion(outputs, targets)
+            loss = criterion(outputs, targets.reshape_as(outputs))
             loss.backward()
             optimizer.step()
             if log_interval > 0 and batch_idx % log_interval == 0:
