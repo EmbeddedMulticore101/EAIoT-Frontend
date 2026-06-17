@@ -31,6 +31,7 @@ def export_to_onnx(model: torch.nn.Module, dummy_input: torch.Tensor, output_pat
             input_names=['input'],
             output_names=['output'],
             dynamic_axes=None,
+            dynamo=False
         )
     if simplify_model:
         onnx_model = onnx.load(output_path)
