@@ -555,11 +555,136 @@ def run_convert_c(onnx_path: str, model_file: str, dataset_file: str, args: argp
     return {'out': output_path, 'name': onnx_name.upper(), 'input': input_bin_path}
 
 
+# def run_pipeline(args: argparse.Namespace) -> None:
+#     """
+#     Executes the entire end-to-end pipeline at once. 
+#     This is used by the legacy CLI and the original single-page GUI worker.
+#     """
+#     _validate_args(args)
+#     os.makedirs(args.output_dir, exist_ok=True)
+
+#     device = _select_device(args)
+
+#     train_loader = test_loader = calib_loader = None
+#     dataset_name = None
+#     if args.dataset_file:
+#         train_loader, test_loader, calib_loader, dataset_name = _load_dataloaders(args)
+
+#     # ONNX-only path
+#     if args.onnx_path:
+#         print(f"Using existing ONNX model: {args.onnx_path}")
+#         artifact_name = os.path.splitext(os.path.basename(args.onnx_path))[0]
+#         onnx_to_use = _quantize_onnx_if_requested(args, args.onnx_path, artifact_name, calib_loader)
+#         if args.export_c:
+#             _convert_onnx_to_c(args, onnx_to_use, test_loader=test_loader, dataset_name=dataset_name)
+#         print("Pipeline completed successfully.")
+#         return
+
+#     pruning_config = _build_pruning_config(args)
+#     validate_pruning_config(pruning_config)
+#     if pruning_config.mode == 'during' and not args.train:
+#         raise ValueError("--prune during requires --train true. Use --prune after when loading existing weights.")
+
+#     model, dummy_input, model_name = _load_model_and_dummy_input(args, fallback_loader=test_loader)
+#     if dummy_input is None:
+#         if test_loader is None:
+#             raise ValueError("Could not infer dummy input. Add get_dummy_input() to the model file or provide --dataset-file.")
+#         dummy_input = _first_input_batch(test_loader)
+
+#     if args.classification:
+#         criterion: nn.Module = nn.CrossEntropyLoss()
+#         eval_fn = evaluate_classification
+#     else:
+#         criterion = nn.MSELoss()
+#         eval_fn = evaluate_regression
+
+#     loaded_checkpoint_stem = None
+#     pruning_was_applied = False
+    
+#     if getattr(args, 'weights_path', None) or getattr(args, 'load_model', None):
+#         target_path = getattr(args, 'weights_path', None) or args.load_model
+#         if target_path and target_path.lower() not in ('auto', 'true', 'yes', '1', 'false', 'no', '0', 'none'):
+#             if not os.path.exists(target_path):
+#                 raise FileNotFoundError(
+#                     f"Weights file {target_path} does not exist. "
+#                     "Train the model first, pass --weights-path"
+#                 )
+#             state_dict = torch.load(target_path, map_location='cpu')
+#             try:
+#                 model.load_state_dict(state_dict)
+#             except RuntimeError as e:
+#                 raise RuntimeError(
+#                     f"Error loading state dict from {target_path}: {e}\n"
+#                     "If this checkpoint was saved with --prune-finalize false, save/load a finalized checkpoint instead."
+#                 ) from e
+#             loaded_checkpoint_stem = _checkpoint_stem(target_path)
+#             print(f"Loaded model weights from {target_path}")
+        
+#     if args.train:
+#         optimizer = optim.Adam(model.parameters(), lr=args.learning_rate)
+#         pruning_config_for_step = _make_during_pruning_config(args, pruning_config)
+
+#         def pruning_callback(current_model: nn.Module, epoch_number: int) -> None:
+#             nonlocal pruning_was_applied
+#             if should_prune_epoch(epoch_number, pruning_config):
+#                 apply_pruning(current_model, pruning_config_for_step)
+#                 pruning_was_applied = True
+#                 _print_pruning_summary(current_model, pruning_config, f"Pruning after epoch {epoch_number}")
+
+#         callback = pruning_callback if pruning_config.mode == 'during' else None
+#         model = train_model(
+#             model,
+#             train_loader,
+#             criterion,
+#             optimizer,
+#             epochs=args.epochs,
+#             device=device,
+#             log_interval=100,
+#             epoch_end_callback=callback,
+#         )
+
+#     if pruning_config.mode == 'after':
+#         apply_pruning(model, pruning_config)
+#         pruning_was_applied = pruning_config.enabled
+#         _print_pruning_summary(model, pruning_config, "Pruning after training/loading")
+
+#     if pruning_was_applied and pruning_config.finalize:
+#         finalize_pruning(model, pruning_config)
+#         _print_pruning_summary(model, pruning_config, "Finalized pruning")
+#     elif pruning_was_applied:
+#         print(
+#             "Warning: --prune-finalize false leaves pruning masks/re-parameterisations in the state_dict. "
+#             "A fresh model may not load that checkpoint unless the same pruning hooks are recreated."
+#         )
+
+#     base_artifact_stem = loaded_checkpoint_stem or model_name
+#     artifact_name = _append_suffix_once(base_artifact_stem, '_pruned') if pruning_was_applied else base_artifact_stem
+
+#     if args.train or pruning_was_applied:
+#         final_weights_path = os.path.join(args.output_dir, f"{artifact_name}.pt")
+#         torch.save(model.state_dict(), final_weights_path)
+#         print(f"Saved PyTorch weights to {final_weights_path}")
+
+#     metric = eval_fn(model, test_loader, device=device)
+#     if args.classification:
+#         print(f"Test accuracy: {metric * 100:.2f}%")
+#     else:
+#         print(f"Test mean squared error: {metric:.6f}")
+
+#     model = replace_lstm_with_linear(model).to(device)
+
+#     onnx_path = os.path.join(args.output_dir, f"{artifact_name}.onnx")
+#     export_to_onnx(model, dummy_input.to(device), onnx_path)
+#     print(f"Exported ONNX model to {onnx_path}")
+
+#     onnx_to_use = _quantize_onnx_if_requested(args, onnx_path, artifact_name, calib_loader)
+
+#     if args.export_c:
+#         _convert_onnx_to_c(args, onnx_to_use, test_loader=test_loader, dataset_name=dataset_name)
+
+#     print("Pipeline completed successfully.")
+
 def run_pipeline(args: argparse.Namespace) -> None:
-    """
-    Executes the entire end-to-end pipeline at once. 
-    This is used by the legacy CLI and the original single-page GUI worker.
-    """
     _validate_args(args)
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -570,7 +695,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
     if args.dataset_file:
         train_loader, test_loader, calib_loader, dataset_name = _load_dataloaders(args)
 
-    # ONNX-only path
     if args.onnx_path:
         print(f"Using existing ONNX model: {args.onnx_path}")
         artifact_name = os.path.splitext(os.path.basename(args.onnx_path))[0]
@@ -665,6 +789,23 @@ def run_pipeline(args: argparse.Namespace) -> None:
         torch.save(model.state_dict(), final_weights_path)
         print(f"Saved PyTorch weights to {final_weights_path}")
 
+    if getattr(args, 'calib_quant', False):
+        print("--- Executing Post-Training Calibration-Based Quantization (PyTorch) ---")
+        from quantization.calib_quantizer import add_calibrated_quantization
+        exclude_list = [s.strip() for s in args.calib_exclude_layers.split(',')] if args.calib_exclude_layers else []
+        model = add_calibrated_quantization(
+            model=model,
+            calibration_loader=calib_loader,
+            weight_bits=args.calib_weight_bits,
+            activation_bits=args.calib_activation_bits,
+            quantize_first_layer=args.quantize_first_layer,
+            quantize_last_layer=args.quantize_last_layer,
+            per_channel_weights=args.calib_per_channel_weights,
+            num_calibration_batches=args.num_calibration_batches,
+            exclude_layers=exclude_list
+        )
+        print("Model tracking complete. Target layers substituted with fake-quantized operations.")
+
     metric = eval_fn(model, test_loader, device=device)
     if args.classification:
         print(f"Test accuracy: {metric * 100:.2f}%")
@@ -683,8 +824,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
         _convert_onnx_to_c(args, onnx_to_use, test_loader=test_loader, dataset_name=dataset_name)
 
     print("Pipeline completed successfully.")
-
-
 # ==========================================
 # CLI Entry Point
 # ==========================================
@@ -844,7 +983,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-    
+
 def main() -> None:
     """Execution triggered by command line."""
     args = parse_args()
