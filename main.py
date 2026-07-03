@@ -689,16 +689,85 @@ def run_pipeline(args: argparse.Namespace) -> None:
 # CLI Entry Point
 # ==========================================
 
+# def parse_args() -> argparse.Namespace:
+#     parser = argparse.ArgumentParser(description="Train, evaluate, quantise and convert models.")
+
+#     # Custom model/dataset selection.
+#     parser.add_argument('--model-file', type=str,
+#                         help='Path to a Python file containing a custom model with a get_model() function.')
+#     parser.add_argument('--dataset-file', type=str,
+#                         help='Path to a Python file containing a custom dataset loader with a get_dataloaders() function.')
+#     parser.add_argument('--data-path', type=str, default='./data', help='Absolute path to the data directory')
+#     # Training control.
+#     parser.add_argument('--train', type=str2bool, default=True,
+#                         help='If false, skip training and load existing model weights.')
+#     parser.add_argument('--epochs', type=int, default=1, help='Number of training epochs.')
+#     parser.add_argument('--batch-size', type=int, default=64, help='Training batch size.')
+#     parser.add_argument('--test-batch-size', type=int, default=1000, help='Testing batch size.')
+#     parser.add_argument('--learning-rate', type=float, default=0.001, help='Learning rate for Adam optimiser.')
+#     parser.add_argument('--output-dir', type=str, default='build', help='Directory to store outputs.')
+#     parser.add_argument('--device', type=str, default=None, help='Device on which to run training/evaluation/export, e.g. cpu or cuda.')
+#     parser.add_argument('--seq-len', type=int, default=12,
+#                         help='Sequence length for synthetic sine dataset and dummy input for LSTM.')
+#     parser.add_argument('--classification', type=str2bool, default=True,
+#                         help='Set true for classification, false for regression.')
+#     parser.add_argument('--weights-path', '--load-model', dest='weights_path', type=str, nargs='?', const='auto', default=None,
+#                         help='Checkpoint path to load. Alias: --load-model.')
+
+#     # PyTorch pruning controls.
+#     parser.add_argument('--prune', type=str, choices=['none', 'during', 'after'], default='none',
+#                         help='Apply PyTorch pruning: none, during training, or once after training/loading.')
+#     parser.add_argument('--prune-amount', type=float, default=0.0,
+#                         help='Fraction of selected weights/channels to prune, e.g. 0.3 for 30%%.')
+#     parser.add_argument('--prune-method', type=str,
+#                         choices=['l1_unstructured', 'random_unstructured', 'ln_structured', 'random_structured'],
+#                         default='l1_unstructured', help='PyTorch pruning method to use.')
+#     parser.add_argument('--prune-layers', type=str, choices=['linear', 'conv', 'both'], default='both',
+#                         help='Layer types to prune: Linear, Conv2d, or both.')
+#     parser.add_argument('--prune-scope', type=str, choices=['local', 'global'], default='local',
+#                         help='Local layer-wise pruning or global pruning across selected parameters. Global supports unstructured methods only.')
+#     parser.add_argument('--prune-bias', type=str2bool, default=False,
+#                         help='Whether to prune layer bias tensors as well as weights.')
+#     parser.add_argument('--prune-structured-dim', type=int, default=0,
+#                         help='Dimension for structured pruning. 0 prunes output channels/neurons.')
+#     parser.add_argument('--prune-structured-norm', type=float, default=2.0,
+#                         help='Norm used by ln_structured pruning.')
+#     parser.add_argument('--prune-start-epoch', type=int, default=1,
+#                         help='First epoch at which --prune during is applied.')
+#     parser.add_argument('--prune-frequency', type=int, default=1,
+#                         help='Epoch interval for --prune during.')
+#     parser.add_argument('--prune-finalize', type=str2bool, default=True,
+#                         help='Remove pruning re-parameterisations after pruning so zeros are stored as normal weights.')
+#     parser.add_argument('--prune-exclude-layers', type=str, default='',
+#                         help='Comma-separated exact module names to skip, e.g. fc2,l3.')
+
+#     # ONNX/quantization/C export controls.
+#     parser.add_argument('--quantize', type=str, choices=['none', 'static', 'dynamic'], default='none',
+#                         help='Apply quantisation to the ONNX model.')
+#     parser.add_argument('--export-c', action='store_true', default=False,
+#                         help='Convert the selected ONNX model to C using onnx2c.')
+#     parser.add_argument('--quant-c', type=str2bool, default=True,
+#                         help='Whether to request quantized helper generation in onnx2c.')
+#     parser.add_argument('--act-type', type=str, default='quint8', help='Activation quantization type.')
+#     parser.add_argument('--weight-type', type=str, default='qint8', help='Weight quantization type.')
+#     parser.add_argument('--onnx-path', type=str, default=None,
+#                         help='Path to an already exported ONNX model. If set, skip PyTorch model loading, training, evaluation, and ONNX export.')
+#     parser.add_argument('--c-output-path', type=str, default=None,
+#                         help='Optional output path for the generated C file. Defaults to <output-dir>/<onnx_stem>.c.')
+#     parser.add_argument('--onnx2c-executable', type=str, default='./onnx2c/build/onnx2c',
+#                         help='Path/name of the onnx2c executable.')
+
+#     return parser.parse_args()
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train, evaluate, quantise and convert models.")
 
-    # Custom model/dataset selection.
     parser.add_argument('--model-file', type=str,
                         help='Path to a Python file containing a custom model with a get_model() function.')
     parser.add_argument('--dataset-file', type=str,
                         help='Path to a Python file containing a custom dataset loader with a get_dataloaders() function.')
     parser.add_argument('--data-path', type=str, default='./data', help='Absolute path to the data directory')
-    # Training control.
+    
     parser.add_argument('--train', type=str2bool, default=True,
                         help='If false, skip training and load existing model weights.')
     parser.add_argument('--epochs', type=int, default=1, help='Number of training epochs.')
@@ -714,7 +783,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--weights-path', '--load-model', dest='weights_path', type=str, nargs='?', const='auto', default=None,
                         help='Checkpoint path to load. Alias: --load-model.')
 
-    # PyTorch pruning controls.
     parser.add_argument('--prune', type=str, choices=['none', 'during', 'after'], default='none',
                         help='Apply PyTorch pruning: none, during training, or once after training/loading.')
     parser.add_argument('--prune-amount', type=float, default=0.0,
@@ -741,7 +809,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--prune-exclude-layers', type=str, default='',
                         help='Comma-separated exact module names to skip, e.g. fc2,l3.')
 
-    # ONNX/quantization/C export controls.
     parser.add_argument('--quantize', type=str, choices=['none', 'static', 'dynamic'], default='none',
                         help='Apply quantisation to the ONNX model.')
     parser.add_argument('--export-c', action='store_true', default=False,
@@ -757,9 +824,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--onnx2c-executable', type=str, default='./onnx2c/build/onnx2c',
                         help='Path/name of the onnx2c executable.')
 
+    parser.add_argument('--calib-quant', type=str2bool, default=False,
+                        help='Enable PyTorch post-training calibration-based quantization.')
+    parser.add_argument('--calib-weight-bits', type=int, default=8,
+                        help='Bit width for quantized weights.')
+    parser.add_argument('--calib-activation-bits', type=int, default=8,
+                        help='Bit width for quantized activations.')
+    parser.add_argument('--num-calibration-batches', type=int, default=10,
+                        help='Number of batches to use for calibration.')
+    parser.add_argument('--calib-per-channel-weights', type=str2bool, default=False,
+                        help='Enable per-channel quantization for weights.')
+    parser.add_argument('--quantize-first-layer', type=str2bool, default=False,
+                        help='Whether to apply quantization to the first network layer.')
+    parser.add_argument('--quantize-last-layer', type=str2bool, default=True,
+                        help='Whether to apply quantization to the last network layer.')
+    parser.add_argument('--calib-exclude-layers', type=str, default='',
+                        help='Comma-separated list of layer names to exclude from quantization.')
+
     return parser.parse_args()
 
 
+    
 def main() -> None:
     """Execution triggered by command line."""
     args = parse_args()
