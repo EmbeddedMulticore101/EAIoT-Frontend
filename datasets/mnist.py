@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader
 import torchvision
 import torchvision.transforms as transforms
 from typing import Tuple
+import os
 
 def get_dataloaders(train_batch_size: int = 64, test_batch_size: int = 1000,
                     root: str = './data', download: bool = True, num_workers: int = 0,
@@ -49,17 +50,18 @@ def get_dataloaders(train_batch_size: int = 64, test_batch_size: int = 1000,
 
 def get_calibration_loader(root: str = './data', batch_size: int = 1,
                            num_samples: int = 200, num_workers: int = 0) -> DataLoader:
-    """Return a small subset of the training data for quantisation calibration.
-
-    This helper constructs a DataLoader over a subset of the MNIST training set
-    limited to ``num_samples`` examples.  During calibration only the input
-    tensors are used.
-    """
+    """Return a small subset of the training data for quantisation calibration."""
+    if (root == './data' or not os.path.exists(root)) and 'PROJECT_ROOT' in os.environ:
+        root = os.path.join(os.environ['PROJECT_ROOT'], 'data')
     transform = transforms.Compose([
         transforms.ToTensor(),
         transforms.Normalize((0.5,), (0.5,))
     ])
-    dataset = torchvision.datasets.MNIST(root=root, train=True, download=True, transform=transform)
+    try:
+        dataset = torchvision.datasets.MNIST(root=root, train=True, download=False, transform=transform)
+    except RuntimeError:
+        dataset = torchvision.datasets.MNIST(root=root, train=True, download=True, transform=transform)
+
     subset = torch.utils.data.Subset(dataset, range(num_samples))
     loader = DataLoader(subset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
     return loader

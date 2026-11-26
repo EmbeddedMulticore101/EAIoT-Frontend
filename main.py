@@ -147,7 +147,13 @@ def _load_model_and_dummy_input(args: argparse.Namespace, fallback_loader=None) 
     elif fallback_loader is not None:
         dummy_input = _first_input_batch(fallback_loader)
 
-    if dummy_input is not None and not isinstance(dummy_input, torch.Tensor):
+    # Only coerce plain list/array-like values into a Tensor. Objects that
+    # already expose their own .to(device) -- e.g. a multi-input wrapper
+    # like tinyllama_decode.py's _TupleInput, used when a model genuinely
+    # needs several named ONNX inputs rather than one -- are passed through
+    # unchanged; torch.as_tensor() has no way to stack differently-shaped
+    # tensors into one Tensor and would raise on exactly that case.
+    if dummy_input is not None and not isinstance(dummy_input, torch.Tensor) and not hasattr(dummy_input, 'to'):
         dummy_input = torch.as_tensor(dummy_input)
 
     return model, dummy_input, model_name
@@ -555,136 +561,11 @@ def run_convert_c(onnx_path: str, model_file: str, dataset_file: str, args: argp
     return {'out': output_path, 'name': onnx_name.upper(), 'input': input_bin_path}
 
 
-# def run_pipeline(args: argparse.Namespace) -> None:
-#     """
-#     Executes the entire end-to-end pipeline at once. 
-#     This is used by the legacy CLI and the original single-page GUI worker.
-#     """
-#     _validate_args(args)
-#     os.makedirs(args.output_dir, exist_ok=True)
-
-#     device = _select_device(args)
-
-#     train_loader = test_loader = calib_loader = None
-#     dataset_name = None
-#     if args.dataset_file:
-#         train_loader, test_loader, calib_loader, dataset_name = _load_dataloaders(args)
-
-#     # ONNX-only path
-#     if args.onnx_path:
-#         print(f"Using existing ONNX model: {args.onnx_path}")
-#         artifact_name = os.path.splitext(os.path.basename(args.onnx_path))[0]
-#         onnx_to_use = _quantize_onnx_if_requested(args, args.onnx_path, artifact_name, calib_loader)
-#         if args.export_c:
-#             _convert_onnx_to_c(args, onnx_to_use, test_loader=test_loader, dataset_name=dataset_name)
-#         print("Pipeline completed successfully.")
-#         return
-
-#     pruning_config = _build_pruning_config(args)
-#     validate_pruning_config(pruning_config)
-#     if pruning_config.mode == 'during' and not args.train:
-#         raise ValueError("--prune during requires --train true. Use --prune after when loading existing weights.")
-
-#     model, dummy_input, model_name = _load_model_and_dummy_input(args, fallback_loader=test_loader)
-#     if dummy_input is None:
-#         if test_loader is None:
-#             raise ValueError("Could not infer dummy input. Add get_dummy_input() to the model file or provide --dataset-file.")
-#         dummy_input = _first_input_batch(test_loader)
-
-#     if args.classification:
-#         criterion: nn.Module = nn.CrossEntropyLoss()
-#         eval_fn = evaluate_classification
-#     else:
-#         criterion = nn.MSELoss()
-#         eval_fn = evaluate_regression
-
-#     loaded_checkpoint_stem = None
-#     pruning_was_applied = False
-    
-#     if getattr(args, 'weights_path', None) or getattr(args, 'load_model', None):
-#         target_path = getattr(args, 'weights_path', None) or args.load_model
-#         if target_path and target_path.lower() not in ('auto', 'true', 'yes', '1', 'false', 'no', '0', 'none'):
-#             if not os.path.exists(target_path):
-#                 raise FileNotFoundError(
-#                     f"Weights file {target_path} does not exist. "
-#                     "Train the model first, pass --weights-path"
-#                 )
-#             state_dict = torch.load(target_path, map_location='cpu')
-#             try:
-#                 model.load_state_dict(state_dict)
-#             except RuntimeError as e:
-#                 raise RuntimeError(
-#                     f"Error loading state dict from {target_path}: {e}\n"
-#                     "If this checkpoint was saved with --prune-finalize false, save/load a finalized checkpoint instead."
-#                 ) from e
-#             loaded_checkpoint_stem = _checkpoint_stem(target_path)
-#             print(f"Loaded model weights from {target_path}")
-        
-#     if args.train:
-#         optimizer = optim.Adam(model.parameters(), lr=args.learning_rate)
-#         pruning_config_for_step = _make_during_pruning_config(args, pruning_config)
-
-#         def pruning_callback(current_model: nn.Module, epoch_number: int) -> None:
-#             nonlocal pruning_was_applied
-#             if should_prune_epoch(epoch_number, pruning_config):
-#                 apply_pruning(current_model, pruning_config_for_step)
-#                 pruning_was_applied = True
-#                 _print_pruning_summary(current_model, pruning_config, f"Pruning after epoch {epoch_number}")
-
-#         callback = pruning_callback if pruning_config.mode == 'during' else None
-#         model = train_model(
-#             model,
-#             train_loader,
-#             criterion,
-#             optimizer,
-#             epochs=args.epochs,
-#             device=device,
-#             log_interval=100,
-#             epoch_end_callback=callback,
-#         )
-
-#     if pruning_config.mode == 'after':
-#         apply_pruning(model, pruning_config)
-#         pruning_was_applied = pruning_config.enabled
-#         _print_pruning_summary(model, pruning_config, "Pruning after training/loading")
-
-#     if pruning_was_applied and pruning_config.finalize:
-#         finalize_pruning(model, pruning_config)
-#         _print_pruning_summary(model, pruning_config, "Finalized pruning")
-#     elif pruning_was_applied:
-#         print(
-#             "Warning: --prune-finalize false leaves pruning masks/re-parameterisations in the state_dict. "
-#             "A fresh model may not load that checkpoint unless the same pruning hooks are recreated."
-#         )
-
-#     base_artifact_stem = loaded_checkpoint_stem or model_name
-#     artifact_name = _append_suffix_once(base_artifact_stem, '_pruned') if pruning_was_applied else base_artifact_stem
-
-#     if args.train or pruning_was_applied:
-#         final_weights_path = os.path.join(args.output_dir, f"{artifact_name}.pt")
-#         torch.save(model.state_dict(), final_weights_path)
-#         print(f"Saved PyTorch weights to {final_weights_path}")
-
-#     metric = eval_fn(model, test_loader, device=device)
-#     if args.classification:
-#         print(f"Test accuracy: {metric * 100:.2f}%")
-#     else:
-#         print(f"Test mean squared error: {metric:.6f}")
-
-#     model = replace_lstm_with_linear(model).to(device)
-
-#     onnx_path = os.path.join(args.output_dir, f"{artifact_name}.onnx")
-#     export_to_onnx(model, dummy_input.to(device), onnx_path)
-#     print(f"Exported ONNX model to {onnx_path}")
-
-#     onnx_to_use = _quantize_onnx_if_requested(args, onnx_path, artifact_name, calib_loader)
-
-#     if args.export_c:
-#         _convert_onnx_to_c(args, onnx_to_use, test_loader=test_loader, dataset_name=dataset_name)
-
-#     print("Pipeline completed successfully.")
-
 def run_pipeline(args: argparse.Namespace) -> None:
+    """
+    Executes the entire end-to-end pipeline at once. 
+    This is used by the legacy CLI and the original single-page GUI worker.
+    """
     _validate_args(args)
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -695,6 +576,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
     if args.dataset_file:
         train_loader, test_loader, calib_loader, dataset_name = _load_dataloaders(args)
 
+    # ONNX-only path
     if args.onnx_path:
         print(f"Using existing ONNX model: {args.onnx_path}")
         artifact_name = os.path.splitext(os.path.basename(args.onnx_path))[0]
@@ -789,28 +671,16 @@ def run_pipeline(args: argparse.Namespace) -> None:
         torch.save(model.state_dict(), final_weights_path)
         print(f"Saved PyTorch weights to {final_weights_path}")
 
-    if getattr(args, 'calib_quant', False):
-        print("--- Executing Post-Training Calibration-Based Quantization (PyTorch) ---")
-        from quantization.calib_quantizer import add_calibrated_quantization
-        exclude_list = [s.strip() for s in args.calib_exclude_layers.split(',')] if args.calib_exclude_layers else []
-        model = add_calibrated_quantization(
-            model=model,
-            calibration_loader=calib_loader,
-            weight_bits=args.calib_weight_bits,
-            activation_bits=args.calib_activation_bits,
-            quantize_first_layer=args.quantize_first_layer,
-            quantize_last_layer=args.quantize_last_layer,
-            per_channel_weights=args.calib_per_channel_weights,
-            num_calibration_batches=args.num_calibration_batches,
-            exclude_layers=exclude_list
-        )
-        print("Model tracking complete. Target layers substituted with fake-quantized operations.")
-
-    metric = eval_fn(model, test_loader, device=device)
-    if args.classification:
-        print(f"Test accuracy: {metric * 100:.2f}%")
+    if args.skip_eval:
+        print("Skipping evaluate_classification/evaluate_regression (--skip-eval): "
+              "this model's forward() doesn't take a single tensor the way "
+              "evaluate_*() assumes (e.g. a multi-input KV-cache decode-step model).")
     else:
-        print(f"Test mean squared error: {metric:.6f}")
+        metric = eval_fn(model, test_loader, device=device)
+        if args.classification:
+            print(f"Test accuracy: {metric * 100:.2f}%")
+        else:
+            print(f"Test mean squared error: {metric:.6f}")
 
     model = replace_lstm_with_linear(model).to(device)
 
@@ -824,89 +694,22 @@ def run_pipeline(args: argparse.Namespace) -> None:
         _convert_onnx_to_c(args, onnx_to_use, test_loader=test_loader, dataset_name=dataset_name)
 
     print("Pipeline completed successfully.")
+
+
 # ==========================================
 # CLI Entry Point
 # ==========================================
 
-# def parse_args() -> argparse.Namespace:
-#     parser = argparse.ArgumentParser(description="Train, evaluate, quantise and convert models.")
-
-#     # Custom model/dataset selection.
-#     parser.add_argument('--model-file', type=str,
-#                         help='Path to a Python file containing a custom model with a get_model() function.')
-#     parser.add_argument('--dataset-file', type=str,
-#                         help='Path to a Python file containing a custom dataset loader with a get_dataloaders() function.')
-#     parser.add_argument('--data-path', type=str, default='./data', help='Absolute path to the data directory')
-#     # Training control.
-#     parser.add_argument('--train', type=str2bool, default=True,
-#                         help='If false, skip training and load existing model weights.')
-#     parser.add_argument('--epochs', type=int, default=1, help='Number of training epochs.')
-#     parser.add_argument('--batch-size', type=int, default=64, help='Training batch size.')
-#     parser.add_argument('--test-batch-size', type=int, default=1000, help='Testing batch size.')
-#     parser.add_argument('--learning-rate', type=float, default=0.001, help='Learning rate for Adam optimiser.')
-#     parser.add_argument('--output-dir', type=str, default='build', help='Directory to store outputs.')
-#     parser.add_argument('--device', type=str, default=None, help='Device on which to run training/evaluation/export, e.g. cpu or cuda.')
-#     parser.add_argument('--seq-len', type=int, default=12,
-#                         help='Sequence length for synthetic sine dataset and dummy input for LSTM.')
-#     parser.add_argument('--classification', type=str2bool, default=True,
-#                         help='Set true for classification, false for regression.')
-#     parser.add_argument('--weights-path', '--load-model', dest='weights_path', type=str, nargs='?', const='auto', default=None,
-#                         help='Checkpoint path to load. Alias: --load-model.')
-
-#     # PyTorch pruning controls.
-#     parser.add_argument('--prune', type=str, choices=['none', 'during', 'after'], default='none',
-#                         help='Apply PyTorch pruning: none, during training, or once after training/loading.')
-#     parser.add_argument('--prune-amount', type=float, default=0.0,
-#                         help='Fraction of selected weights/channels to prune, e.g. 0.3 for 30%%.')
-#     parser.add_argument('--prune-method', type=str,
-#                         choices=['l1_unstructured', 'random_unstructured', 'ln_structured', 'random_structured'],
-#                         default='l1_unstructured', help='PyTorch pruning method to use.')
-#     parser.add_argument('--prune-layers', type=str, choices=['linear', 'conv', 'both'], default='both',
-#                         help='Layer types to prune: Linear, Conv2d, or both.')
-#     parser.add_argument('--prune-scope', type=str, choices=['local', 'global'], default='local',
-#                         help='Local layer-wise pruning or global pruning across selected parameters. Global supports unstructured methods only.')
-#     parser.add_argument('--prune-bias', type=str2bool, default=False,
-#                         help='Whether to prune layer bias tensors as well as weights.')
-#     parser.add_argument('--prune-structured-dim', type=int, default=0,
-#                         help='Dimension for structured pruning. 0 prunes output channels/neurons.')
-#     parser.add_argument('--prune-structured-norm', type=float, default=2.0,
-#                         help='Norm used by ln_structured pruning.')
-#     parser.add_argument('--prune-start-epoch', type=int, default=1,
-#                         help='First epoch at which --prune during is applied.')
-#     parser.add_argument('--prune-frequency', type=int, default=1,
-#                         help='Epoch interval for --prune during.')
-#     parser.add_argument('--prune-finalize', type=str2bool, default=True,
-#                         help='Remove pruning re-parameterisations after pruning so zeros are stored as normal weights.')
-#     parser.add_argument('--prune-exclude-layers', type=str, default='',
-#                         help='Comma-separated exact module names to skip, e.g. fc2,l3.')
-
-#     # ONNX/quantization/C export controls.
-#     parser.add_argument('--quantize', type=str, choices=['none', 'static', 'dynamic'], default='none',
-#                         help='Apply quantisation to the ONNX model.')
-#     parser.add_argument('--export-c', action='store_true', default=False,
-#                         help='Convert the selected ONNX model to C using onnx2c.')
-#     parser.add_argument('--quant-c', type=str2bool, default=True,
-#                         help='Whether to request quantized helper generation in onnx2c.')
-#     parser.add_argument('--act-type', type=str, default='quint8', help='Activation quantization type.')
-#     parser.add_argument('--weight-type', type=str, default='qint8', help='Weight quantization type.')
-#     parser.add_argument('--onnx-path', type=str, default=None,
-#                         help='Path to an already exported ONNX model. If set, skip PyTorch model loading, training, evaluation, and ONNX export.')
-#     parser.add_argument('--c-output-path', type=str, default=None,
-#                         help='Optional output path for the generated C file. Defaults to <output-dir>/<onnx_stem>.c.')
-#     parser.add_argument('--onnx2c-executable', type=str, default='./onnx2c/build/onnx2c',
-#                         help='Path/name of the onnx2c executable.')
-
-#     return parser.parse_args()
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train, evaluate, quantise and convert models.")
 
+    # Custom model/dataset selection.
     parser.add_argument('--model-file', type=str,
                         help='Path to a Python file containing a custom model with a get_model() function.')
     parser.add_argument('--dataset-file', type=str,
                         help='Path to a Python file containing a custom dataset loader with a get_dataloaders() function.')
     parser.add_argument('--data-path', type=str, default='./data', help='Absolute path to the data directory')
-    
+    # Training control.
     parser.add_argument('--train', type=str2bool, default=True,
                         help='If false, skip training and load existing model weights.')
     parser.add_argument('--epochs', type=int, default=1, help='Number of training epochs.')
@@ -922,6 +725,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--weights-path', '--load-model', dest='weights_path', type=str, nargs='?', const='auto', default=None,
                         help='Checkpoint path to load. Alias: --load-model.')
 
+    # PyTorch pruning controls.
     parser.add_argument('--prune', type=str, choices=['none', 'during', 'after'], default='none',
                         help='Apply PyTorch pruning: none, during training, or once after training/loading.')
     parser.add_argument('--prune-amount', type=float, default=0.0,
@@ -948,6 +752,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--prune-exclude-layers', type=str, default='',
                         help='Comma-separated exact module names to skip, e.g. fc2,l3.')
 
+    # ONNX/quantization/C export controls.
     parser.add_argument('--quantize', type=str, choices=['none', 'static', 'dynamic'], default='none',
                         help='Apply quantisation to the ONNX model.')
     parser.add_argument('--export-c', action='store_true', default=False,
@@ -962,26 +767,14 @@ def parse_args() -> argparse.Namespace:
                         help='Optional output path for the generated C file. Defaults to <output-dir>/<onnx_stem>.c.')
     parser.add_argument('--onnx2c-executable', type=str, default='./onnx2c/build/onnx2c',
                         help='Path/name of the onnx2c executable.')
-
-    parser.add_argument('--calib-quant', type=str2bool, default=False,
-                        help='Enable PyTorch post-training calibration-based quantization.')
-    parser.add_argument('--calib-weight-bits', type=int, default=8,
-                        help='Bit width for quantized weights.')
-    parser.add_argument('--calib-activation-bits', type=int, default=8,
-                        help='Bit width for quantized activations.')
-    parser.add_argument('--num-calibration-batches', type=int, default=10,
-                        help='Number of batches to use for calibration.')
-    parser.add_argument('--calib-per-channel-weights', type=str2bool, default=False,
-                        help='Enable per-channel quantization for weights.')
-    parser.add_argument('--quantize-first-layer', type=str2bool, default=False,
-                        help='Whether to apply quantization to the first network layer.')
-    parser.add_argument('--quantize-last-layer', type=str2bool, default=True,
-                        help='Whether to apply quantization to the last network layer.')
-    parser.add_argument('--calib-exclude-layers', type=str, default='',
-                        help='Comma-separated list of layer names to exclude from quantization.')
+    parser.add_argument('--skip-eval', action='store_true', default=False,
+                        help='Skip the evaluate_classification/evaluate_regression call. '
+                             'Needed for models whose forward() does not accept a single '
+                             'tensor of (inputs) the way those functions assume -- e.g. a '
+                             'multi-input KV-cache decode-step model, which takes '
+                             '(token_id, pos, *past_kv) and has no single-batch "accuracy".')
 
     return parser.parse_args()
-
 
 
 def main() -> None:
@@ -992,4 +785,3 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
-

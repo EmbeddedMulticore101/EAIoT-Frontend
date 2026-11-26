@@ -16,3 +16,4 @@ onnxslim>=0.1
 optimum-onnx>=0.1.0
 
 
+ultralytics
