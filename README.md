@@ -71,14 +71,14 @@ Python packages are listed in `requirements.txt`:
 
 Clone the repository:
 ```bash
-git clone http://172.16.142.165:3000/mahdimn/EAIoT-Frontend.git
+git clone https://github.com/EmbeddedMulticore101/EAIoT-Frontend.git
 cd EAIoT-Frontend
 git submodule update --init
 ```
 
 The C export step also requires the external `onnx2c` executable. This is **not** installed by `pip install -r requirements.txt`. Make sure `onnx2c` is included by submodule update --init or clone it separately:
 ```bash
-git clone http://172.16.142.165:3000/mahdimn/onnx2c.git
+git clone https://github.com/EmbeddedMulticore101/onnx2c.git
 ```
 inside onnx2c, follow its README.md to clone its submodules completely.
 
