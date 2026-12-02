@@ -208,6 +208,9 @@ python main.py --help
 | `--output-dir` | `build` | Directory for generated weights, ONNX files, C files, and input `.bin` samples. |
 | `--classification` | `true` | Set `true` for classification loss/evaluation and `false` for regression loss/evaluation. |
 | `--seq-len` | `12` | Sequence length forwarded to compatible model/dataset helpers. |
+| `--data-path` | `./data` | Dataset directory, shared by training, evaluation, and calibration. |
+| `--dataset-arg` | none | Repeatable `KEY=VALUE` options for dataset and calibration helpers; values accept JSON. |
+| `--seed` | `0` | Random seed for reproducible data splits and training. |
 | `--weights-path` | auto | Checkpoint path to load. Alias: `--load-model`. |
 
 ### Checkpoint loading
@@ -985,6 +988,80 @@ The percentage of samples whose complete output passed the configured `numpy.all
 For classification, the percentage of samples for which FP32 and quantized models selected the same class.
 
 ---
+
+## Native C validation
+
+Build the converter after its dependencies have been populated. To avoid Git
+metadata commands during this build, use `/bin/true` for the metadata helper:
+
+```bash
+cmake -S onnx2c -B onnx2c/build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGIT_EXECUTABLE=/bin/true -DGIT_VERSION_STRING=0.0.0 \
+  -DONNX2C_BUILD_TESTS=OFF -DONNX2C_BUILD_BENCHMARKS=OFF
+cmake --build onnx2c/build --target onnx2c -j 4
+```
+
+With CIFAR-10 already available, run fresh one-epoch training of `cifar_cnn`,
+`lstm`, and the repository's small TinyLlama architecture, followed by pruning,
+static/dynamic quantization, C generation, GCC compilation, and native inference:
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+conda run -n torch-specific --no-capture-output python validate_framework.py \
+  --cifar-data /home/mahdi/Documents/brochrue/project/PARS/data
+```
+
+TinyLlama uses `data/tinyshakespeare.txt` (the actual Tiny Shakespeare corpus);
+place it there before running this offline suite. CIFAR-10 and TinyLlama use
+their full training splits; sine regression uses 12,000 generated time steps.
+The runner checks 128 test samples per variant by default. Use `--reuse-trained`
+to keep checkpoints and repeat the later stages. `build/e2e/summary.json` records
+every command, result, comparison, and log path.
+
+For a single FP32 or pruned model:
+
+```bash
+conda run -n torch-specific --no-capture-output python validate_c.py \
+  --onnx-model build/e2e/cifar_cnn/cifar_cnn.onnx \
+  --c-source build/e2e/cifar_cnn/cifar_cnn.c \
+  --model-file models/cifar_cnn.py \
+  --weights-path build/e2e/cifar_cnn/cifar_cnn.pt \
+  --dataset-file datasets/cifar10.py \
+  --data-path /home/mahdi/Documents/brochrue/project/PARS/data \
+  --dataset-arg download=false
+```
+
+For quantized C, select its quantized ONNX file and omit `--model-file` and
+`--weights-path`: its Python reference is that quantized graph in ONNX Runtime.
+Quantization and pruning can change the original FP32 predictions, so each
+variant is compared with its own Python model. Both optimized and unoptimized
+ONNX Runtime sessions are checked. Comparisons require every output to satisfy
+`abs(C - Python) <= 2e-5 + 1e-4 * abs(Python)` and reject nonfinite outputs.
+
+The validator retains `runner.c`, the native `runner` executable, `inputs.bin`,
+`c_outputs.bin`, full Python/C arrays in `outputs.npz`, and `results.json` in a
+folder beside each C source. Run an existing binary as
+`runner inputs.bin output.bin`. Model input samples preserve their dataset dtype,
+including `int64` token IDs for TinyLlama.
+
+Static quantization passed exact Python/C comparisons for both original and
+pruned checkpoints in the validation run. Dynamic quantization remains sensitive
+to small FP32 differences at activation rounding boundaries in CIFAR CNN and
+TinyLlama; the suite reports these as failures at the stated tolerance. LSTM's
+dynamic path passes. Use static calibration for the strict output-parity workflow.
+
+Both `--quant-c false` and `--quant-c true` generate portable C. The latter also
+emits optional accumulator-kernel calls guarded by `ONNX2C_EXTERNAL_KERNELS`.
+Defining that macro requires the accelerator's `QGemm`/`QConv1d`/`QConv2d` APIs;
+the native suite checks the portable fallback and does not run accelerator hardware.
+
+Run the focused workflow/operator and stage-API tests with:
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+conda run -n torch-specific --no-capture-output python -m unittest discover -s tests -v
+```
 
 ## Troubleshooting
 

@@ -99,8 +99,8 @@ class CustomLinearLSTM(nn.Module):
         seq_len, batch_size, _ = x.size()
         if hidden is None:
             num_states = self.num_layers * self.num_directions
-            h_0 = torch.zeros(num_states, batch_size, self.real_hidden_size, device=x.device)
-            c_0 = torch.zeros(num_states, batch_size, self.hidden_size, device=x.device)
+            h_0 = x.new_zeros(num_states, batch_size, self.real_hidden_size)
+            c_0 = x.new_zeros(num_states, batch_size, self.hidden_size)
         else:
             h_0, c_0 = hidden
         current_input = x
@@ -190,7 +190,9 @@ def replace_lstm_with_linear(model: nn.Module) -> nn.Module:
                 bidirectional=module.bidirectional,
                 proj_size=module.proj_size,
             )
+            replacement.to(device=module.weight_ih_l0.device, dtype=module.weight_ih_l0.dtype)
             replacement.load_from_pytorch_lstm(module)
+            replacement.train(module.training)
             setattr(model, name, replacement)
         else:
             replace_lstm_with_linear(module)

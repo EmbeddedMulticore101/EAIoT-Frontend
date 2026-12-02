@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import inspect
+import json
 import os
+import random
 from dataclasses import replace
 from types import ModuleType
 
@@ -47,7 +49,7 @@ def str2bool(v):
     raise argparse.ArgumentTypeError('Boolean value expected.')
 
 
-def save_one_test_sample_to_bin(test_loader, output_path: str, dtype: str = "float32"):
+def save_one_test_sample_to_bin(test_loader, output_path: str, dtype: str | None = None):
     batch = next(iter(test_loader))
 
     if isinstance(batch, (tuple, list)):
@@ -70,7 +72,9 @@ def save_one_test_sample_to_bin(test_loader, output_path: str, dtype: str = "flo
         if array.shape:
             array = array[:1]
 
-    array = np.ascontiguousarray(array.astype(dtype, copy=False))
+    if dtype is not None:
+        array = array.astype(dtype, copy=False)
+    array = np.ascontiguousarray(array)
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     array.tofile(output_path)
     return output_path, tuple(array.shape), str(array.dtype)
@@ -176,13 +180,13 @@ def _load_dataloaders(args: argparse.Namespace):
         'batch_size': args.batch_size,
         'seq_len': args.seq_len,
     }
+    common_kwargs.update(dict(getattr(args, 'dataset_arg', [])))
     train_loader, test_loader = _call_with_supported_kwargs(dataset_module.get_dataloaders, **common_kwargs)
 
     if hasattr(dataset_module, 'get_calibration_loader'):
         calib_loader = _call_with_supported_kwargs(
             dataset_module.get_calibration_loader,
-            batch_size=1,
-            seq_len=args.seq_len,
+            **{**common_kwargs, 'batch_size': 1},
         )
     else:
         calib_loader = train_loader
@@ -315,7 +319,7 @@ def _quantize_onnx_if_requested(
     return quantized_path
 
 
-def _convert_onnx_to_c(args: argparse.Namespace, onnx_to_use: str, test_loader=None, dataset_name: str | None = None) -> None:
+def _convert_onnx_to_c(args: argparse.Namespace, onnx_to_use: str, test_loader=None, dataset_name: str | None = None) -> str | None:
     onnx_name = os.path.splitext(os.path.basename(onnx_to_use))[0]
     c_output_path = args.c_output_path or os.path.join(args.output_dir, f"{onnx_name}.c")
     os.makedirs(os.path.dirname(c_output_path) or '.', exist_ok=True)
@@ -371,6 +375,7 @@ def _validate_args(args: argparse.Namespace) -> None:
 
 def run_training(args: argparse.Namespace) -> str:
     """Trains a PyTorch model and saves the .pt file."""
+    _seed_everything(args)
     os.makedirs(args.output_dir, exist_ok=True)
     device = _select_device(args)
 
@@ -391,12 +396,13 @@ def run_training(args: argparse.Namespace) -> str:
         eval_fn = evaluate_regression
 
     # Load existing weights instead of training if requested
-    if not args.train and args.weights_path:
-        if not os.path.exists(args.weights_path):
-            raise FileNotFoundError(f"Weights file {args.weights_path} does not exist.")
-        model.load_state_dict(torch.load(args.weights_path, map_location='cpu'))
-        print(f"Loaded existing weights from {args.weights_path}")
-        return args.weights_path
+    if not args.train:
+        checkpoint_path = _resolve_checkpoint_path(args, model_name)
+        if not os.path.exists(checkpoint_path):
+            raise FileNotFoundError(f"Weights file {checkpoint_path} does not exist.")
+        model.load_state_dict(torch.load(checkpoint_path, map_location='cpu'))
+        print(f"Loaded existing weights from {checkpoint_path}")
+        return checkpoint_path
 
     print(f"Starting training with model: {args.model_file}")
     pruning_config = _build_pruning_config(args)
@@ -404,7 +410,6 @@ def run_training(args: argparse.Namespace) -> str:
     pruning_was_applied = False
 
     optimizer = optim.Adam(model.parameters(), lr=args.learning_rate)
-    pruning_config_for_step = _make_during_pruning_config(args, pruning_config)
 
     def pruning_callback(current_model: nn.Module, epoch_number: int) -> None:
         nonlocal pruning_was_applied
@@ -459,8 +464,7 @@ def run_pruning(pt_path: str, model_file: str, dataset_file: str, args: argparse
     pruning_config = _build_pruning_config(args)
     if pruning_config.mode == 'none':
         print("Warning: Pruning mode was set to 'none'. Overriding to 'after' for the pruning stage.")
-        pruning_config.mode = 'after'
-        pruning_config.enabled = True
+        pruning_config = replace(pruning_config, mode='after')
 
     apply_pruning(model, pruning_config)
     _print_pruning_summary(model, pruning_config, "Pruning applied")
@@ -533,7 +537,7 @@ def run_quantization(onnx_path: str, quant_type: str, dataset_file: str, args: a
 def run_build(c_path, model_name, input_path):
     return f"source <vivado path> \n make add-model MODEL_C={c_path} MODEL_NAME={model_name.upper()} INPUT_BIN={input_path} \n make all \n make deploy \n make host"
 
-def run_convert_c(onnx_path: str, model_file: str, dataset_file: str, args: argparse.Namespace) -> str:
+def run_convert_c(onnx_path: str, model_file: str | None, dataset_file: str | None, args: argparse.Namespace) -> dict[str, str | None]:
     """Converts an ONNX representation into C code utilizing onnx2c."""
     args.onnx_path = onnx_path
     args.model_file = model_file
@@ -554,6 +558,8 @@ def run_convert_c(onnx_path: str, model_file: str, dataset_file: str, args: argp
     
     print(f"C conversion complete. Saved to {output_path}")
     output_path = os.path.abspath(output_path)
+    if input_bin_path is None:
+        return {'out': output_path, 'name': onnx_name.upper(), 'input': None}
     input_bin_path = os.path.abspath(input_bin_path)
     commands = run_build(output_path, onnx_name, input_bin_path)
     print("Follow README of backend repository or run below commands in command line or terminal in the specified order to run hardware codes, inside backend directory:")
@@ -567,6 +573,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
     This is used by the legacy CLI and the original single-page GUI worker.
     """
     _validate_args(args)
+    _seed_everything(args)
     os.makedirs(args.output_dir, exist_ok=True)
 
     device = _select_device(args)
@@ -607,9 +614,9 @@ def run_pipeline(args: argparse.Namespace) -> None:
     loaded_checkpoint_stem = None
     pruning_was_applied = False
     
-    if getattr(args, 'weights_path', None) or getattr(args, 'load_model', None):
-        target_path = getattr(args, 'weights_path', None) or args.load_model
-        if target_path and target_path.lower() not in ('auto', 'true', 'yes', '1', 'false', 'no', '0', 'none'):
+    if not args.train or getattr(args, 'weights_path', None) or getattr(args, 'load_model', None):
+        target_path = _resolve_checkpoint_path(args, model_name)
+        if target_path:
             if not os.path.exists(target_path):
                 raise FileNotFoundError(
                     f"Weights file {target_path} does not exist. "
@@ -700,6 +707,24 @@ def run_pipeline(args: argparse.Namespace) -> None:
 # CLI Entry Point
 # ==========================================
 
+def _seed_everything(args: argparse.Namespace) -> None:
+    seed = getattr(args, 'seed', 0)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def _parse_dataset_arg(value: str) -> tuple[str, object]:
+    key, separator, raw = value.partition('=')
+    if not separator or not key.strip():
+        raise argparse.ArgumentTypeError('Expected KEY=VALUE for --dataset-arg.')
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = raw
+    return key.strip(), parsed
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train, evaluate, quantise and convert models.")
 
@@ -709,6 +734,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--dataset-file', type=str,
                         help='Path to a Python file containing a custom dataset loader with a get_dataloaders() function.')
     parser.add_argument('--data-path', type=str, default='./data', help='Absolute path to the data directory')
+    parser.add_argument('--dataset-arg', action='append', type=_parse_dataset_arg, default=[],
+                        metavar='KEY=VALUE', help='Extra dataset/calibration option; repeat as needed. Values accept JSON.')
+    parser.add_argument('--seed', type=int, default=0, help='Random seed for repeatable data splits and training.')
     # Training control.
     parser.add_argument('--train', type=str2bool, default=True,
                         help='If false, skip training and load existing model weights.')

@@ -37,7 +37,7 @@ def evaluate_classification(model: nn.Module, data_loader: DataLoader,
             inputs, targets = inputs.to(device), targets.to(device)
             outputs = model(inputs)
             _, predicted = torch.max(outputs.data, 1)
-            total += targets.size(0)
+            total += targets.numel()
             correct += (predicted == targets).sum().item()
     return correct / total if total > 0 else 0.0
 

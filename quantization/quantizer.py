@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections import Counter
+import copy
 import torch
 import onnx
 from onnxsim import simplify
@@ -110,13 +112,35 @@ def quantize_model(onnx_model_path: str, output_model_path: str, calibration_loa
     if calibration_loader is None:
         # Use dynamic quantisation
         wt = QuantType.QInt8 if weight_type.lower() == 'qint8' else QuantType.QUInt8
-        ort_quantize_dynamic(
-            onnx_model_path,
-            output_model_path,
-            weight_type=wt,
-            op_types_to_quantize=["MatMul", "Gemm"],
-            per_channel=False
-        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model = onnx.load(onnx_model_path)
+            initializers = {value.name: value for value in model.graph.initializer}
+            uses = Counter(name for node in model.graph.node for name in node.input)
+            # ORT 1.22 lowers Gemm by transposing its initializer in place.
+            # A shared LSTM weight otherwise gets transposed once per time
+            # step, leaving an invalid graph. Give each Gemm its own copy.
+            for index, node in enumerate(model.graph.node):
+                if node.op_type != 'Gemm':
+                    continue
+                for operand in (0, 1):
+                    name = node.input[operand]
+                    if name in initializers and uses[name] > 1:
+                        value = copy.deepcopy(initializers[name])
+                        value.name = f'{name}__gemm_{index}_{operand}'
+                        model.graph.initializer.append(value)
+                        node.input[operand] = value.name
+            dynamic_source = os.path.join(tmpdir, 'dynamic_source.onnx')
+            onnx.save(model, dynamic_source)
+            ort_quantize_dynamic(
+                dynamic_source,
+                output_model_path,
+                weight_type=wt,
+                op_types_to_quantize=["MatMul", "Gemm"],
+                per_channel=False,
+                # Gemm lowering also creates intermediates after shape
+                # inference; these FP32 tensors need an explicit default.
+                extra_options={'DefaultTensorType': onnx.TensorProto.FLOAT},
+            )
     else:
         # Perform static quantisation; first prepare the model
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -144,5 +168,8 @@ def quantize_model(onnx_model_path: str, output_model_path: str, calibration_loa
             )
     # Simplify the quantized model
     onnx_model = onnx.load(output_model_path)
-    onnx_model, _ = simplify(onnx_model, dynamic_input_shape=False, skip_fuse_bn=True)
+    onnx_model, valid = simplify(onnx_model, dynamic_input_shape=False, skip_fuse_bn=True)
+    if not valid:
+        raise RuntimeError('Quantized ONNX simplification failed numerical validation.')
+    onnx.checker.check_model(onnx_model)
     onnx.save(onnx_model, output_model_path)

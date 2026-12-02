@@ -35,10 +35,13 @@ def export_to_onnx(model: torch.nn.Module, dummy_input: torch.Tensor, output_pat
         )
     if simplify_model:
         onnx_model = onnx.load(output_path)
-        onnx_model, _ = simplify(onnx_model, dynamic_input_shape=False, skip_fuse_bn=True)
+        onnx_model, valid = simplify(onnx_model, dynamic_input_shape=False, skip_fuse_bn=True)
+        if not valid:
+            raise RuntimeError('ONNX simplification failed numerical validation.')
         for n in onnx_model.graph.node:
             if n.op_type == "Reshape":
                 for a in n.attribute:
                     if a.name == "allowzero":
                         a.i = 0   # zero in shape means "copy input dimension"
+        onnx.checker.check_model(onnx_model)
         onnx.save(onnx_model, output_path)
