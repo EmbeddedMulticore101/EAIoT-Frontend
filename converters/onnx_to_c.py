@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import re
 from pathlib import Path
 
 def convert_to_c(onnx_path: str, output_dir: str, onnx2c_executable: str = 'onnx2c',
@@ -50,6 +51,8 @@ def convert_to_c(onnx_path: str, output_dir: str, onnx2c_executable: str = 'onnx
             result = subprocess.run(cmd, stdout=f, stderr=subprocess.PIPE, text=True)
         if result.returncode != 0:
             raise RuntimeError(f"onnx2c failed with exit code {result.returncode}:\n{result.stderr}")
+        if not re.search(r'\bvoid\s+entry\s*\([^)]*\)\s*\{', temporary_path.read_text()):
+            raise RuntimeError('onnx2c returned success without generating a C entry function.')
         os.replace(temporary_path, output_path)
     finally:
         if temporary_path is not None:

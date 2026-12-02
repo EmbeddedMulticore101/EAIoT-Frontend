@@ -13,6 +13,7 @@ from torch import nn
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 from typing import Callable, Optional
+from .targets import classification_targets, regression_targets
 
 
 def train_model(model: nn.Module, train_loader: DataLoader, criterion: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
@@ -47,22 +48,48 @@ def train_model(model: nn.Module, train_loader: DataLoader, criterion: Callable[
     nn.Module
         The trained model (returned for convenience).
     """
+    if not isinstance(epochs, int) or epochs < 1:
+        raise ValueError('Training epochs must be a positive integer.')
+    if device is None:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    before = dict(model.named_parameters())
+    before_devices = {name: parameter.device for name, parameter in before.items()}
+    optimizer_state = optimizer.state_dict() if optimizer.state else None
     model.to(device)
+    after = dict(model.named_parameters())
+    replacements = {parameter: after[name] for name, parameter in before.items() if name in after}
+    converted = any(parameter is not after[name] or before_devices[name] != after[name].device
+                    for name, parameter in before.items() if name in after)
+    if converted:
+        for group in optimizer.param_groups:
+            group['params'] = [replacements.get(parameter, parameter) for parameter in group['params']]
+        if optimizer_state is not None:
+            optimizer.load_state_dict(optimizer_state)
+    if isinstance(criterion, nn.Module):
+        criterion.to(device)
     for epoch in range(epochs):
         model.train()
+        batches = 0
         for batch_idx, (inputs, targets) in enumerate(train_loader):
             inputs, targets = inputs.to(device), targets.to(device)
             optimizer.zero_grad()
             outputs = model(inputs)
-            # If targets have an extra dimension (e.g. (batch,1)), squeeze it
-            if not (outputs.dim() > 1 and outputs.size(-1) == 1) and (targets.dim() > 1 and targets.size(-1) == 1):
-                targets = targets.squeeze(-1)
+            if isinstance(criterion, (nn.CrossEntropyLoss, nn.NLLLoss)):
+                targets = classification_targets(outputs, targets,
+                    soft_labels=isinstance(criterion, nn.CrossEntropyLoss), ignore_index=criterion.ignore_index)
+            elif isinstance(criterion, (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss)):
+                targets = regression_targets(outputs, targets)
 
             loss = criterion(outputs, targets)
+            if not torch.isfinite(loss).all():
+                raise ValueError(f'Training loss is not finite at epoch {epoch + 1}, batch {batch_idx}.')
             loss.backward()
             optimizer.step()
+            batches += 1
             if log_interval > 0 and batch_idx % log_interval == 0:
                 print(f"Epoch {epoch+1}/{epochs} Batch {batch_idx}/{len(train_loader)}\tLoss: {loss.item():.4f}")
+        if not batches:
+            raise ValueError('Training loader yielded no batches.')
         epoch_number = epoch + 1
         if epoch_end_callback is not None:
             epoch_end_callback(model, epoch_number)

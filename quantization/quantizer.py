@@ -6,6 +6,9 @@ import os
 import tempfile
 from collections import Counter
 import copy
+from collections.abc import Mapping
+from pathlib import Path
+import numpy as np
 import torch
 import onnx
 from onnxsim import simplify
@@ -50,34 +53,88 @@ class GenericCalibrationDataReader(CalibrationDataReader):
         Maximum number of batches to use for calibration.  If ``None``, the
         entire dataloader is consumed.
     """
-    def __init__(self, dataloader: Iterable[Any], input_name: str, max_samples: Optional[int] = None) -> None:
-        self._iter = iter(dataloader)
+    def __init__(self, dataloader: Iterable[Any], input_name: str, max_samples: Optional[int] = None,
+                 input_specs: Optional[dict] = None) -> None:
+        if max_samples is not None and (not isinstance(max_samples, int) or max_samples < 1):
+            raise ValueError('Calibration batch limit must be a positive integer.')
         self.input_name = input_name
         self.max_samples = max_samples
-        self._count = 0
+        self.input_specs = input_specs or {input_name: (None, None)}
+        self._iter = self._batches(dataloader)
+        self._cache = []
+        self._position = 0
+
+    def _batches(self, dataloader):
+        buffered = None
+        emitted = False
+        for batch in dataloader:
+            inputs = batch[0] if isinstance(batch, (tuple, list)) else batch
+            if not isinstance(inputs, Mapping):
+                if len(self.input_specs) != 1:
+                    raise ValueError('Multi-input calibration batches must map ONNX input names to tensors.')
+                inputs = {self.input_name: inputs}
+            elif len(self.input_specs) == 1 and self.input_name not in inputs:
+                aliases = [key for key in ('input', 'inputs', 'x', 'data') if key in inputs]
+                if aliases:
+                    inputs = {self.input_name: inputs[aliases[0]]}
+            values = {}
+            for name, (dtype, shape) in self.input_specs.items():
+                if name not in inputs:
+                    raise ValueError(f'Calibration batch is missing model input {name!r}.')
+                value = inputs[name]
+                if isinstance(value, torch.Tensor):
+                    value = value.detach().cpu().numpy()
+                value = np.ascontiguousarray(value, dtype=dtype) if np.ndim(value) else np.asarray(value, dtype=dtype)
+                if np.issubdtype(value.dtype, np.floating) and not np.isfinite(value).all():
+                    raise ValueError(f'Calibration input {name} must contain finite values.')
+                if shape is not None:
+                    if value.ndim != len(shape) or any(
+                        expected > 0 and value.shape[index] != expected
+                        for index, expected in enumerate(shape) if index > 0):
+                        raise ValueError(f'Calibration input {name} has shape {value.shape}, expected {shape}.')
+                values[name] = value
+            # Fixed-size exports usually have batch size one, even when the
+            # fallback training loader supplies larger batches. Repack rather
+            # than passing an invalid shape to ONNX Runtime.
+            spec_shape = next(iter(self.input_specs.values()))[1]
+            if spec_shape and spec_shape[0] > 0 and all(value.ndim for value in values.values()):
+                batch_size = spec_shape[0]
+                sizes = {value.shape[0] for value in values.values()}
+                if len(sizes) != 1:
+                    raise ValueError('Calibration inputs must have equal batch sizes.')
+                if buffered is not None:
+                    values = {key: np.concatenate((buffered[key], value), axis=0) for key, value in values.items()}
+                available = next(iter(values.values())).shape[0]
+                for start in range(0, available - batch_size + 1, batch_size):
+                    emitted = True
+                    yield {key: np.array(value[start:start + batch_size], copy=True) for key, value in values.items()}
+                remainder = available % batch_size
+                buffered = {key: value[-remainder:] for key, value in values.items()} if remainder else None
+            else:
+                emitted = True
+                yield {key: np.array(value, copy=True) for key, value in values.items()}
+        if buffered is not None and not emitted:
+            raise ValueError('Calibration data does not contain one complete model batch.')
+
+    def rewind(self) -> None:
+        self._position = 0
 
     def get_next(self) -> Optional[dict]:
-        if self.max_samples is not None and self._count >= self.max_samples:
+        if self._position < len(self._cache):
+            result = self._cache[self._position]
+            self._position += 1
+            return result
+        if self.max_samples is not None and self._position >= self.max_samples:
             return None
         try:
-            batch = next(self._iter)
+            result = next(self._iter)
         except StopIteration:
             return None
-        self._count += 1
-        # Extract inputs; batch may be (inputs, targets) or just inputs
-        if isinstance(batch, (tuple, list)):
-            inputs = batch[0]
-        else:
-            inputs = batch
-        # Convert PyTorch tensor to numpy
-        if isinstance(inputs, torch.Tensor):
-            arr = inputs.detach().cpu().numpy()
-        else:
-            # Assume it is already numpy or list
-            arr = inputs
-        return {self.input_name: arr}
+        self._cache.append(result)
+        self._position += 1
+        return result
 
-def quantize_model(onnx_model_path: str, output_model_path: str, calibration_loader: Optional[Iterable[Any]] = None,
+def _quantize_model(onnx_model_path: str, output_model_path: str, calibration_loader: Optional[Iterable[Any]] = None,
                    input_name: str = 'input', quant_format: Optional[str] = 'qoperator',
                    activation_type: Optional[str] = 'quint8', weight_type: Optional[str] = 'qint8',
                    max_calibration_batches: int = 200) -> None:
@@ -137,6 +194,7 @@ def quantize_model(onnx_model_path: str, output_model_path: str, calibration_loa
                 weight_type=wt,
                 op_types_to_quantize=["MatMul", "Gemm"],
                 per_channel=False,
+                reduce_range=weight_type == 'qint8',
                 # Gemm lowering also creates intermediates after shape
                 # inference; these FP32 tensors need an explicit default.
                 extra_options={'DefaultTensorType': onnx.TensorProto.FLOAT},
@@ -152,7 +210,14 @@ def quantize_model(onnx_model_path: str, output_model_path: str, calibration_loa
                 skip_optimization=False,
             )
             # Setup calibration reader
-            reader = GenericCalibrationDataReader(calibration_loader, input_name=input_name, max_samples=max_calibration_batches)
+            graph = onnx.load(preprocessed_path).graph
+            initializer_names = {value.name for value in graph.initializer}
+            specs = {value.name: (
+                onnx.helper.tensor_dtype_to_np_dtype(value.type.tensor_type.elem_type),
+                tuple(dim.dim_value for dim in value.type.tensor_type.shape.dim))
+                for value in graph.input if value.name not in initializer_names}
+            reader = GenericCalibrationDataReader(calibration_loader, input_name=input_name,
+                max_samples=max_calibration_batches, input_specs=specs)
             fmt = QuantFormat.QOperator
             act_type = QuantType.QUInt8 if activation_type.lower() == 'quint8' else QuantType.QInt8
             wt_type = QuantType.QInt8 if weight_type.lower() == 'qint8' else QuantType.QUInt8
@@ -164,7 +229,9 @@ def quantize_model(onnx_model_path: str, output_model_path: str, calibration_loa
                 activation_type=act_type,
                 weight_type=wt_type,
                 op_types_to_quantize=['MatMul', 'Gemm', 'Conv'],
-                extra_options={'unify_op_type_gen_bool_device': True},
+                # U8/S8 full-range dot products can saturate on CPUs without
+                # VNNI. Reduced weight range avoids that intermediate overflow.
+                reduce_range=activation_type == 'quint8' and weight_type == 'qint8',
             )
     # Simplify the quantized model
     onnx_model = onnx.load(output_model_path)
@@ -173,3 +240,45 @@ def quantize_model(onnx_model_path: str, output_model_path: str, calibration_loa
         raise RuntimeError('Quantized ONNX simplification failed numerical validation.')
     onnx.checker.check_model(onnx_model)
     onnx.save(onnx_model, output_model_path)
+
+
+def quantize_model(onnx_model_path: str, output_model_path: str,
+                   calibration_loader: Optional[Iterable[Any]] = None,
+                   input_name: Optional[str] = None, quant_format: Optional[str] = 'qoperator',
+                   activation_type: Optional[str] = 'quint8', weight_type: Optional[str] = 'qint8',
+                   max_calibration_batches: int = 200) -> None:
+    """Validate and atomically quantize an FP32 ONNX graph.
+
+    Input names and calibration shapes are taken from the graph. Existing
+    artifacts remain untouched if calibration, conversion, or checking fails.
+    """
+    activation_type = (activation_type or 'quint8').lower()
+    weight_type = (weight_type or 'qint8').lower()
+    if activation_type not in ('qint8', 'quint8') or weight_type not in ('qint8', 'quint8'):
+        raise ValueError('Quantization types must be qint8 or quint8.')
+    if (quant_format or 'qoperator').lower() != 'qoperator':
+        raise ValueError('Only qoperator quantization format is supported.')
+    if not isinstance(max_calibration_batches, int) or max_calibration_batches < 1:
+        raise ValueError('max_calibration_batches must be a positive integer.')
+    if calibration_loader is not None and activation_type == 'qint8' and weight_type == 'quint8':
+        raise ValueError('ONNX Runtime does not support signed activations with unsigned weights.')
+    source, destination = Path(onnx_model_path), Path(output_model_path)
+    if source.resolve() == destination.resolve():
+        raise ValueError('Quantization output must be different from the source model.')
+    model = onnx.load(source)
+    quantized_ops = {'QuantizeLinear', 'DequantizeLinear', 'DynamicQuantizeLinear',
+                     'MatMulInteger', 'ConvInteger', 'QGemm', 'QLinearConv', 'QLinearMatMul'}
+    if any(node.op_type in quantized_ops for node in model.graph.node):
+        raise ValueError('The input model is already quantized; provide its FP32 source.')
+    initializer_names = {value.name for value in model.graph.initializer}
+    input_names = [value.name for value in model.graph.input if value.name not in initializer_names]
+    if input_name is not None and input_name not in input_names:
+        raise ValueError(f'Input {input_name!r} is not a model input: {input_names}')
+    input_name = input_name or (input_names[0] if input_names else 'input')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        temporary_output = os.path.join(directory, 'quantized.onnx')
+        _quantize_model(str(source), temporary_output, calibration_loader, input_name,
+                        quant_format, activation_type, weight_type, max_calibration_batches)
+        onnx.checker.check_model(onnx.load(temporary_output), full_check=True)
+        os.replace(temporary_output, destination)

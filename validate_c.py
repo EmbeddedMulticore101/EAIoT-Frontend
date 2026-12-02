@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import random
+import re
 import subprocess
 import time
 
@@ -20,6 +22,7 @@ import onnxruntime as ort
 import torch
 
 from main import _call_with_supported_kwargs, _load_module_from_file, _parse_dataset_arg
+from trainers.checkpoints import load_checkpoint
 
 
 _C_TYPES = {
@@ -56,6 +59,19 @@ def compile_runner(onnx_path: Path, c_source: Path, output_dir: Path, cc='gcc'):
         raise ValueError('The dataset validator requires exactly one model input.')
     input_shape, input_dtype = _tensor_spec(inputs[0])
     output_specs = [_tensor_spec(value) for value in graph.output]
+    signature = re.search(r'\bvoid\s+entry\s*\(([^)]*)\)\s*\{', c_source.read_text())
+    if signature is None:
+        raise ValueError('Generated C must define the entry function.')
+    parameters = [parameter.strip() for parameter in signature.group(1).split(',')]
+    expected_specs = [(input_shape, input_dtype), *output_specs]
+    if len(parameters) != len(expected_specs):
+        raise ValueError('C entry input/output count does not match the ONNX model.')
+    for parameter, (shape, dtype) in zip(parameters, expected_specs):
+        dimensions = tuple(int(value) for value in re.findall(r'\[(\d+)\]', parameter))
+        if not re.search(r'\b' + re.escape(_C_TYPES[dtype]) + r'\b', parameter):
+            raise ValueError('C entry element types do not match the ONNX model.')
+        if (dimensions and dimensions != shape) or (not dimensions and int(np.prod(shape)) != 1):
+            raise ValueError(f'C entry shape {dimensions} does not match ONNX shape {shape}.')
     declarations = [_declaration('input', input_shape, input_dtype)]
     declarations.extend(_declaration(f'output_{i}', shape, dtype)
                         for i, (shape, dtype) in enumerate(output_specs))
@@ -103,6 +119,8 @@ def _session(path, optimized):
 
 
 def compare(actual, expected, atol, rtol):
+    if not all(math.isfinite(value) and value >= 0 for value in (atol, rtol)):
+        raise ValueError('Comparison tolerances must be finite and nonnegative.')
     actual = np.asarray(actual, dtype=np.float64)
     expected = np.asarray(expected, dtype=np.float64)
     if actual.shape != expected.shape:
@@ -119,6 +137,8 @@ def compare(actual, expected, atol, rtol):
 
 
 def validate(args):
+    if not all(math.isfinite(value) and value >= 0 for value in (args.atol, args.rtol)):
+        raise ValueError('Comparison tolerances must be finite and nonnegative.')
     started = time.monotonic()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -136,19 +156,46 @@ def validate(args):
            **dict(args.dataset_arg)})
     samples = []
     targets = []
+    pending_inputs, pending_targets = [], []
     for inputs, labels in loader:
         for item, label in zip(inputs, labels):
-            sample = np.ascontiguousarray(item.unsqueeze(0).numpy(), dtype=input_dtype)
+            value = item.detach().cpu().numpy() if isinstance(item, torch.Tensor) else np.asarray(item)
+            target = label.detach().cpu().numpy() if isinstance(label, torch.Tensor) else np.asarray(label)
+            if tuple(value.shape) == input_shape:
+                sample = np.asarray(value, dtype=input_dtype)
+                sample_target = target
+            elif input_shape and tuple(value.shape) == input_shape[1:]:
+                pending_inputs.append(value)
+                pending_targets.append(target)
+                if len(pending_inputs) < input_shape[0]:
+                    continue
+                sample = np.asarray(pending_inputs, dtype=input_dtype)
+                sample_target = pending_targets[0] if input_shape[0] == 1 else np.stack(pending_targets)
+                pending_inputs, pending_targets = [], []
+            else:
+                raise ValueError(f'Dataset example {value.shape} cannot populate ONNX input {input_shape}.')
+            sample = np.ascontiguousarray(sample) if sample.ndim else sample
             if sample.shape != input_shape:
                 raise ValueError(f'Dataset input {sample.shape} != ONNX input {input_shape}')
             samples.append(sample)
-            targets.append(label.numpy())
+            targets.append(sample_target)
             if len(samples) >= args.num_samples:
                 break
         if len(samples) >= args.num_samples:
             break
     if len(samples) != args.num_samples:
         raise ValueError(f'Requested {args.num_samples} samples; loader yielded {len(samples)}')
+
+    # Let the checked runtime validate values (for example embedding indices)
+    # before passing them to generated C kernels without bounds checks.
+    outputs = {}
+    for optimized in (False, True):
+        session = _session(onnx_path, optimized)
+        values = [np.concatenate([value.reshape(-1) for value in session.run(None, {input_name: sample})])
+                  for sample in samples]
+        if not all(np.isfinite(value).all() for value in values):
+            raise ValueError('Python reference returned nonfinite outputs.')
+        outputs['onnx_optimized' if optimized else 'onnx'] = np.stack(values)
 
     input_file, output_file = output_dir / 'inputs.bin', output_dir / 'c_outputs.bin'
     np.stack(samples).tofile(input_file)
@@ -171,22 +218,24 @@ def validate(args):
         c_outputs.append(np.concatenate([value.reshape(-1) for value in values]))
     c_outputs = np.stack(c_outputs)
 
-    outputs = {}
-    for optimized in (False, True):
-        session = _session(onnx_path, optimized)
-        values = [np.concatenate([value.reshape(-1) for value in session.run(None, {input_name: sample})])
-                  for sample in samples]
-        outputs['onnx_optimized' if optimized else 'onnx'] = np.stack(values)
     comparisons = {f'c_vs_{name}': compare(c_outputs, value, args.atol, args.rtol)
                    for name, value in outputs.items()}
     if args.model_file:
         module = _load_module_from_file(args.model_file, 'validation_model')
-        model = _call_with_supported_kwargs(module.get_model, seq_len=args.seq_len)
-        model.load_state_dict(torch.load(args.weights_path, map_location='cpu', weights_only=True))
+        model = _call_with_supported_kwargs(module.get_model, seq_len=dict(args.dataset_arg).get('seq_len', args.seq_len))
+        load_checkpoint(model, args.weights_path)
         model.eval()
+        def flatten(value):
+            if isinstance(value, torch.Tensor):
+                return [value.detach().cpu().numpy().reshape(-1)]
+            if isinstance(value, dict):
+                return [array for item in value.values() for array in flatten(item)]
+            if isinstance(value, (tuple, list)):
+                return [array for item in value for array in flatten(item)]
+            raise TypeError(f'Unsupported PyTorch output type: {type(value).__name__}')
         with torch.no_grad():
             outputs['pytorch'] = np.stack([
-                model(torch.from_numpy(sample)).detach().numpy().reshape(-1) for sample in samples])
+                np.concatenate(flatten(model(torch.from_numpy(sample)))) for sample in samples])
         comparisons['c_vs_pytorch'] = compare(c_outputs, outputs['pytorch'], args.atol, args.rtol)
         comparisons['onnx_vs_pytorch'] = compare(outputs['onnx'], outputs['pytorch'], args.atol, args.rtol)
 
@@ -229,8 +278,8 @@ def parse_args():
     parser.add_argument('--output-dir')
     parser.add_argument('--cc', default='gcc')
     args = parser.parse_args()
-    if args.num_samples < 1 or args.atol < 0 or args.rtol < 0:
-        parser.error('Samples must be positive and tolerances nonnegative.')
+    if args.num_samples < 1 or not all(math.isfinite(value) and value >= 0 for value in (args.atol, args.rtol)):
+        parser.error('Samples must be positive and tolerances finite and nonnegative.')
     if args.model_file and not args.weights_path:
         parser.error('--model-file requires --weights-path.')
     return args

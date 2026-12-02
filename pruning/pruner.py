@@ -7,7 +7,8 @@ layers in CNNs either during training or after training/loading.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import math
 from typing import Iterable, Literal, Sequence
 
 import torch
@@ -109,7 +110,7 @@ def _iter_prunable_modules(
     module_types = _selected_module_types(layers)
     excluded = set(exclude)
     for name, module in model.named_modules():
-        if not name or name in excluded:
+        if name in excluded:
             continue
         if isinstance(module, module_types):
             yield name, module
@@ -132,19 +133,22 @@ def validate_pruning_config(config: PruningConfig) -> None:
     """Validate pruning options early and fail with actionable messages."""
     if config.mode not in ("none", "during", "after"):
         raise ValueError("--prune must be one of: none, during, after")
-    if config.amount < 0:
-        raise ValueError("--prune-amount must be non-negative")
-    if 0 < config.amount < 1:
-        pass
-    elif config.amount >= 1:
-        raise ValueError(
-            "--prune-amount currently expects a fraction between 0 and 1 "
-            "for predictable CLI behaviour"
-        )
-    if config.frequency < 1:
-        raise ValueError("--prune-frequency must be at least 1")
-    if config.start_epoch < 1:
-        raise ValueError("--prune-start-epoch must be at least 1")
+    if not math.isfinite(config.amount) or not 0 <= config.amount <= 1:
+        raise ValueError('--prune-amount must be a finite fraction between 0 and 1, inclusive')
+    if config.method not in ('l1_unstructured', 'random_unstructured', 'ln_structured', 'random_structured'):
+        raise ValueError(f'Unsupported pruning method: {config.method}')
+    if config.layers not in ('linear', 'conv', 'both'):
+        raise ValueError(f'Unsupported pruning layer selection: {config.layers}')
+    if config.scope not in ('local', 'global'):
+        raise ValueError(f'Unsupported pruning scope: {config.scope}')
+    if not isinstance(config.frequency, int) or config.frequency < 1:
+        raise ValueError('--prune-frequency must be a positive integer')
+    if not isinstance(config.start_epoch, int) or config.start_epoch < 1:
+        raise ValueError('--prune-start-epoch must be a positive integer')
+    if not isinstance(config.structured_dim, int):
+        raise ValueError('--prune-structured-dim must be an integer')
+    if math.isnan(config.structured_norm):
+        raise ValueError('--prune-structured-norm must not be NaN')
     if config.scope == "global" and config.method in ("ln_structured", "random_structured"):
         raise ValueError("Global pruning is only supported for unstructured pruning methods")
     if config.prune_bias and config.method in ("ln_structured", "random_structured"):
@@ -158,8 +162,18 @@ def should_prune_epoch(epoch: int, config: PruningConfig) -> bool:
     return epoch >= config.start_epoch and (epoch - config.start_epoch) % config.frequency == 0
 
 
-def apply_pruning(model: nn.Module, config: PruningConfig) -> nn.Module:
+def apply_pruning(model: nn.Module, config: PruningConfig, *, seed: int | None = None) -> nn.Module:
     """Apply the requested pruning method in place and return ``model``."""
+    if seed is not None:
+        if not isinstance(seed, int):
+            raise ValueError('Pruning seed must be an integer.')
+        devices = sorted({parameter.device.index for parameter in model.parameters() if parameter.is_cuda})
+        with torch.random.fork_rng(devices=devices):
+            torch.set_rng_state(torch.Generator().manual_seed(seed).get_state())
+            for device in devices:
+                with torch.cuda.device(device):
+                    torch.cuda.manual_seed(seed)
+            return apply_pruning(model, config)
     validate_pruning_config(config)
     if not config.enabled:
         return model
@@ -168,6 +182,13 @@ def apply_pruning(model: nn.Module, config: PruningConfig) -> nn.Module:
     if not parameters:
         print("Pruning requested, but no matching Linear/Conv2d layers were found.")
         return model
+
+    # Validate every selected tensor before changing any of them.
+    if config.method in ('ln_structured', 'random_structured'):
+        for module, parameter_name in parameters:
+            rank = getattr(module, parameter_name).ndim
+            if not -rank <= config.structured_dim < rank:
+                raise ValueError(f'--prune-structured-dim {config.structured_dim} is invalid for a rank-{rank} parameter')
 
     if config.scope == "global":
         pruning_method = (
@@ -178,6 +199,9 @@ def apply_pruning(model: nn.Module, config: PruningConfig) -> nn.Module:
         prune.global_unstructured(parameters, pruning_method=pruning_method, amount=config.amount)
     else:
         for module, parameter_name in parameters:
+            mask = getattr(module, parameter_name + '_mask', None)
+            if mask is not None and torch.count_nonzero(mask).item() == 0:
+                continue
             if config.method == "l1_unstructured":
                 prune.l1_unstructured(module, name=parameter_name, amount=config.amount)
             elif config.method == "random_unstructured":
@@ -211,6 +235,68 @@ def finalize_pruning(model: nn.Module, config: PruningConfig) -> nn.Module:
     return model
 
 
+def prepare_pruning_masks(model: nn.Module, config: PruningConfig) -> None:
+    """Preserve pre-existing sparse weights when training a pruned checkpoint."""
+    validate_pruning_config(config)
+    if not config.enabled:
+        return
+    parameters = _parameters_to_prune(model, config)
+    if config.method in ('ln_structured', 'random_structured'):
+        for module, name in parameters:
+            if not -getattr(module, name).ndim <= config.structured_dim < getattr(module, name).ndim:
+                raise ValueError('Structured pruning dimension is invalid for a selected parameter.')
+    for module, name in parameters:
+        if not hasattr(module, name + '_mask') and torch.any(getattr(module, name).detach() == 0):
+            prune.custom_from_mask(module, name, (getattr(module, name).detach() != 0).to(getattr(module, name).dtype))
+
+
+def apply_pruning_target(model: nn.Module, config: PruningConfig, *, seed: int | None = None) -> nn.Module:
+    """Reach a cumulative sparsity target without re-pruning existing masks.
+
+    Structured targets count channels; unstructured targets count elements.
+    Existing sparsity is monotonic and is never undone to meet a lower target.
+    """
+    if seed is not None:
+        devices = sorted({parameter.device.index for parameter in model.parameters() if parameter.is_cuda})
+        with torch.random.fork_rng(devices=devices):
+            torch.set_rng_state(torch.Generator().manual_seed(seed).get_state())
+            for device in devices:
+                with torch.cuda.device(device): torch.cuda.manual_seed(seed)
+            return apply_pruning_target(model, config)
+    prepare_pruning_masks(model, config)
+    if not config.enabled:
+        return model
+    parameters = _parameters_to_prune(model, config)
+    def counts(module, name):
+        mask = getattr(module, name + '_mask', None)
+        if mask is None:
+            mask = torch.ones_like(getattr(module, name))
+        if config.method in ('ln_structured', 'random_structured'):
+            axis = config.structured_dim % mask.ndim
+            mask = mask.movedim(axis, 0).reshape(mask.shape[axis], -1).any(1)
+        return mask.numel(), int(torch.count_nonzero(mask).item())
+    if config.scope == 'global':
+        total, remaining = 0, 0
+        for module, name in parameters:
+            size, left = counts(module, name)
+            total += size; remaining += left
+        needed = max(0, round(config.amount * total) - (total - remaining))
+        if needed and remaining:
+            apply_pruning(model, replace(config, amount=needed / remaining))
+        return model
+    for module, name in parameters:
+        size, remaining = counts(module, name)
+        needed = max(0, round(config.amount * size) - (size - remaining))
+        if not needed or not remaining:
+            continue
+        amount = needed / remaining
+        if config.method == 'l1_unstructured': prune.l1_unstructured(module, name, amount)
+        elif config.method == 'random_unstructured': prune.random_unstructured(module, name, amount)
+        elif config.method == 'ln_structured': prune.ln_structured(module, name, amount, config.structured_norm, config.structured_dim)
+        else: prune.random_structured(module, name, amount, config.structured_dim)
+    return model
+
+
 def pruning_sparsity(model: nn.Module, config: PruningConfig) -> tuple[int, int, float]:
     """Count zero values in selected prunable parameters.
 
@@ -231,7 +317,9 @@ def pruning_sparsity(model: nn.Module, config: PruningConfig) -> tuple[int, int,
                 tensor = getattr(module, parameter_name, None)
                 if tensor is None:
                     continue
-                data = tensor.detach()
+                original = getattr(module, parameter_name + '_orig', None)
+                mask = getattr(module, parameter_name + '_mask', None)
+                data = (original * mask).detach() if original is not None and mask is not None else tensor.detach()
                 zeros += int(torch.count_nonzero(data == 0).item())
                 total += data.numel()
     sparsity = (zeros / total) if total else 0.0

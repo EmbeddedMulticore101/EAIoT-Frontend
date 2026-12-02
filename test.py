@@ -34,17 +34,8 @@ _ONNX_NUMPY_DTYPES: dict[str, np.dtype] = {
 
 
 def _load_module_from_file(path: str, module_name: str) -> ModuleType:
-    source = Path(path)
-    if not source.is_file():
-        raise FileNotFoundError(f"Python file does not exist: {source}")
-
-    spec = importlib.util.spec_from_file_location(module_name, source)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not import Python file: {source}")
-
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    from main import _load_module_from_file as load_module
+    return load_module(path, module_name)
 
 
 def _call_with_supported_kwargs(function, **candidate_kwargs):
@@ -91,6 +82,7 @@ def _load_test_loader(args: argparse.Namespace) -> Iterable[Any]:
 
     custom_kwargs = dict(args.dataset_arg)
     loader_kwargs = {
+        'root': getattr(args, 'data_path', './data'),
         "train_batch_size": 1,
         "test_batch_size": 1,
         "batch_size": 1,
@@ -169,6 +161,8 @@ def _session(path: str) -> ort.InferenceSession:
 
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
     return ort.InferenceSession(
         str(model_path),
         sess_options=options,
@@ -202,11 +196,11 @@ def _shape_compatible(sample_shape: tuple[int, ...], model_shape: list[Any]) -> 
     return True
 
 
-def _softmax(values: np.ndarray) -> np.ndarray:
-    shifted = values - np.max(values)
+def _softmax(values: np.ndarray, axis=None) -> np.ndarray:
+    shifted = values - np.max(values, axis=axis, keepdims=True)
     exponents = np.exp(shifted)
-    denominator = np.sum(exponents)
-    if denominator == 0 or not np.isfinite(denominator):
+    denominator = np.sum(exponents, axis=axis, keepdims=True)
+    if np.any(denominator == 0) or not np.isfinite(denominator).all():
         return np.full_like(values, np.nan, dtype=np.float64)
     return exponents / denominator
 
@@ -255,12 +249,13 @@ def _infer_task(
     if requested_task != "auto":
         return requested_task
 
-    flat_output = np.asarray(output).reshape(-1)
+    output = np.asarray(output)
+    flat_output = output.reshape(-1)
     if target is not None:
         target_array = np.asarray(target)
         if (
             flat_output.size > 1
-            and target_array.size == 1
+            and (target_array.size == 1 if output.ndim < 2 else target_array.size == output.size // output.shape[1])
             and np.issubdtype(target_array.dtype, np.integer)
         ):
             return "classification"
@@ -272,6 +267,10 @@ def _file_size_mb(path: str) -> float:
 
 
 def compare_models(args: argparse.Namespace) -> dict[str, Any]:
+    if not all(math.isfinite(value) and value >= 0 for value in (args.atol, args.rtol)):
+        raise ValueError('Comparison tolerances must be finite and nonnegative.')
+    from main import _seed_everything
+    _seed_everything(args)
     fp32_session = _session(args.fp32_model)
     quant_session = _session(args.quantized_model)
 
@@ -320,11 +319,15 @@ def compare_models(args: argparse.Namespace) -> dict[str, Any]:
             )
         if not fp32_outputs:
             raise ValueError("The ONNX models produced no outputs.")
+        if any(np.asarray(left).shape != np.asarray(right).shape for left, right in zip(fp32_outputs, quant_outputs)):
+            raise ValueError('The models produced different output shapes.')
 
         # The current framework exports one output. Concatenate if a custom model
         # happens to expose several outputs so the numerical comparison remains useful.
         fp32_output = np.concatenate([np.asarray(x).reshape(-1) for x in fp32_outputs])
         quant_output = np.concatenate([np.asarray(x).reshape(-1) for x in quant_outputs])
+        if not np.isfinite(fp32_output).all() or not np.isfinite(quant_output).all():
+            raise ValueError('Models returned nonfinite output values.')
         if fp32_output.shape != quant_output.shape:
             raise ValueError(
                 "The models produced different flattened output shapes: "
@@ -338,7 +341,7 @@ def compare_models(args: argparse.Namespace) -> dict[str, Any]:
         cosine = _cosine_similarity(fp32_float, quant_float)
 
         if resolved_task is None:
-            resolved_task = _infer_task(args.task, fp32_output, target)
+            resolved_task = _infer_task(args.task, fp32_outputs[0], target)
 
         within_tolerance = bool(
             np.allclose(fp32_float, quant_float, rtol=args.rtol, atol=args.atol)
@@ -356,19 +359,34 @@ def compare_models(args: argparse.Namespace) -> dict[str, Any]:
         }
 
         if resolved_task == "classification":
-            fp32_class = int(np.argmax(fp32_float))
-            quant_class = int(np.argmax(quant_float))
-            target_value = _target_scalar(target)
-            label = int(target_value) if isinstance(target_value, int) else None
-            classification_records.append((label, fp32_class, quant_class))
-
-            fp32_probability = float(np.max(_softmax(fp32_float)))
-            quant_probability = float(np.max(_softmax(quant_float)))
+            left, right = np.asarray(fp32_outputs[0], dtype=np.float64), np.asarray(quant_outputs[0], dtype=np.float64)
+            axis = 1 if left.ndim >= 2 else 0
+            fp32_classes, quant_classes = left.argmax(axis).reshape(-1), right.argmax(axis).reshape(-1)
+            labels = None if target is None else np.asarray(target).reshape(-1)
+            if labels is not None and not np.issubdtype(labels.dtype, np.integer):
+                if labels.size != left.size:
+                    raise ValueError('Classification targets must be integer indices or class probabilities.')
+                probabilities = labels.reshape(left.shape)
+                if np.any(probabilities < 0) or not np.allclose(probabilities.sum(axis), 1):
+                    raise ValueError('Soft classification targets must sum to one.')
+                labels = probabilities.argmax(axis).reshape(-1)
+            if labels is not None and labels.size != fp32_classes.size:
+                raise ValueError('Classification labels do not match the model prediction shape.')
+            for index, (fp32_class, quant_class) in enumerate(zip(fp32_classes, quant_classes)):
+                label = int(labels[index]) if labels is not None else None
+                if label == -100: label = None
+                if label is not None and not 0 <= label < left.shape[axis]:
+                    raise ValueError('Classification target is outside the model class range.')
+                classification_records.append((label, int(fp32_class), int(quant_class)))
+            fp32_class = int(fp32_classes[0]) if fp32_classes.size == 1 else fp32_classes.tolist()
+            quant_class = int(quant_classes[0]) if quant_classes.size == 1 else quant_classes.tolist()
+            fp32_probability = float(_softmax(left, axis).max(axis).mean())
+            quant_probability = float(_softmax(right, axis).max(axis).mean())
             record.update(
                 {
                     "fp32_prediction": fp32_class,
                     "quantized_prediction": quant_class,
-                    "prediction_agreement": fp32_class == quant_class,
+                    "prediction_agreement": bool(np.array_equal(fp32_classes, quant_classes)),
                     "fp32_top_probability": fp32_probability,
                     "quantized_top_probability": quant_probability,
                 }
@@ -451,6 +469,7 @@ def compare_models(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     if resolved_task == "classification":
+        summary['classification_predictions'] = len(classification_records)
         agreement_count = sum(fp32 == quant for _, fp32, quant in classification_records)
         summary["prediction_agreement"] = agreement_count / len(classification_records)
 
@@ -537,6 +556,8 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="Dataset Python file exposing get_dataloaders().",
     )
+    parser.add_argument('--data-path', default='./data', help='Dataset directory.')
+    parser.add_argument('--seed', type=int, default=0, help='Random seed for repeatable test data.')
     parser.add_argument(
         "--task",
         choices=("auto", "classification", "regression"),
@@ -613,6 +634,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--show-samples cannot be negative.")
     if args.max_output_values < 1:
         parser.error("--max-output-values must be at least 1.")
+    if not all(math.isfinite(value) and value >= 0 for value in (args.atol, args.rtol)):
+        parser.error('Tolerances must be finite and nonnegative.')
+    if not 0 <= args.seed < 2**32:
+        parser.error('Seed must be between zero and 2**32 - 1.')
     return args
 
 

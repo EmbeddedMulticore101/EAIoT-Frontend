@@ -11,8 +11,11 @@ import argparse
 import importlib.util
 import inspect
 import json
+import math
 import os
 import random
+import sys
+import tempfile
 from dataclasses import replace
 from types import ModuleType
 
@@ -26,6 +29,8 @@ from converters.lstm_linear import replace_lstm_with_linear
 from pruning import (
     PruningConfig,
     apply_pruning,
+    apply_pruning_target,
+    prepare_pruning_masks,
     finalize_pruning,
     parse_excluded_layers,
     pruning_sparsity,
@@ -33,6 +38,7 @@ from pruning import (
     validate_pruning_config,
 )
 from trainers import train_model, evaluate_classification, evaluate_regression
+from trainers.checkpoints import load_checkpoint, save_checkpoint
 from converters.export_onnx import export_to_onnx
 
 
@@ -42,20 +48,25 @@ def str2bool(v):
         return v
     if v is None:
         return False
-    if v.lower() in ('yes', 'true', 't', 'y', '1'):
+    if str(v).lower() in ('yes', 'true', 't', 'y', '1'):
         return True
-    if v.lower() in ('no', 'false', 'f', 'n', '0'):
+    if str(v).lower() in ('no', 'false', 'f', 'n', '0'):
         return False
     raise argparse.ArgumentTypeError('Boolean value expected.')
 
 
-def save_one_test_sample_to_bin(test_loader, output_path: str, dtype: str | None = None):
-    batch = next(iter(test_loader))
+def save_one_test_sample_to_bin(test_loader, output_path: str, dtype: str | None = None,
+                                expected_shape=None, input_name: str | None = None):
+    iterator = iter(test_loader)
+    try:
+        batch = next(iterator)
+    except StopIteration as error:
+        raise ValueError('Cannot export input bytes from an empty test loader.') from error
 
     if isinstance(batch, (tuple, list)):
         inputs = batch[0]
     elif isinstance(batch, dict):
-        for key in ("input", "inputs", "x", "data"):
+        for key in (input_name, "input", "inputs", "x", "data"):
             if key in batch:
                 inputs = batch[key]
                 break
@@ -65,18 +76,43 @@ def save_one_test_sample_to_bin(test_loader, output_path: str, dtype: str | None
         inputs = batch
 
     if isinstance(inputs, torch.Tensor):
-        sample = inputs[:1].detach().cpu().contiguous()
+        sample = inputs.detach().cpu().contiguous()
         array = sample.numpy()
     else:
         array = np.asarray(inputs)
-        if array.shape:
-            array = array[:1]
+    count = expected_shape[0] if expected_shape and expected_shape[0] > 0 else 1
+    if array.ndim:
+        arrays = [array[:count]]
+        available = len(arrays[0])
+        while available < count:
+            try:
+                following = next(iterator)
+            except StopIteration as error:
+                raise ValueError(f'Test loader has fewer than {count} examples required by the ONNX batch.') from error
+            following = following[0] if isinstance(following, (tuple, list)) else following
+            if isinstance(following, dict):
+                key = next((name for name in (input_name, 'input', 'inputs', 'x', 'data') if name in following), None)
+                following = following[key] if key is not None else next(iter(following.values()))
+            if isinstance(following, torch.Tensor):
+                following = following.detach().cpu().numpy()
+            part = np.asarray(following)[:count - available]
+            arrays.append(part)
+            available += len(part)
+        array = np.concatenate(arrays, axis=0)
+    if expected_shape == () and array.size == 1:
+        array = array.reshape(())
+    if expected_shape is not None and (array.ndim != len(expected_shape) or any(
+            size > 0 and actual != size for actual, size in zip(array.shape, expected_shape))):
+        raise ValueError(f'Test sample shape {array.shape} does not match ONNX input {expected_shape}.')
 
     if dtype is not None:
         array = array.astype(dtype, copy=False)
-    array = np.ascontiguousarray(array)
+    array = np.ascontiguousarray(array) if array.ndim else array
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    array.tofile(output_path)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(output_path) or '.') as directory:
+        temporary = os.path.join(directory, 'input.bin')
+        array.tofile(temporary)
+        os.replace(temporary, output_path)
     return output_path, tuple(array.shape), str(array.dtype)
 
 
@@ -90,7 +126,16 @@ def _load_module_from_file(path: str, module_name: str) -> ModuleType:
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load Python file {path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    previous = sys.modules.get(module_name)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        if previous is None:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = previous
+        raise
     return module
 
 
@@ -141,12 +186,13 @@ def _load_model_and_dummy_input(args: argparse.Namespace, fallback_loader=None) 
     if not hasattr(model_module, 'get_model'):
         raise AttributeError(f"Model source for {model_name} must define a get_model() function")
 
-    model = _call_with_supported_kwargs(model_module.get_model, seq_len=args.seq_len)
+    seq_len = dict(getattr(args, 'dataset_arg', []) or []).get('seq_len', args.seq_len)
+    model = _call_with_supported_kwargs(model_module.get_model, seq_len=seq_len)
     dummy_input = None
     if hasattr(model_module, 'get_dummy_input'):
         dummy_input = _call_with_supported_kwargs(
             model_module.get_dummy_input,
-            seq_len=args.seq_len,
+            seq_len=seq_len,
         )
     elif fallback_loader is not None:
         dummy_input = _first_input_batch(fallback_loader)
@@ -163,7 +209,7 @@ def _load_model_and_dummy_input(args: argparse.Namespace, fallback_loader=None) 
     return model, dummy_input, model_name
 
 
-def _load_dataloaders(args: argparse.Namespace):
+def _load_dataloaders(args: argparse.Namespace, *, need_calibration: bool | None = None):
     if not args.dataset_file:
         raise ValueError("You must specify --dataset-file for the PyTorch pipeline or for static ONNX quantization.")
 
@@ -180,16 +226,26 @@ def _load_dataloaders(args: argparse.Namespace):
         'batch_size': args.batch_size,
         'seq_len': args.seq_len,
     }
-    common_kwargs.update(dict(getattr(args, 'dataset_arg', [])))
+    common_kwargs.update(dict(getattr(args, 'dataset_arg', []) or []))
     train_loader, test_loader = _call_with_supported_kwargs(dataset_module.get_dataloaders, **common_kwargs)
 
-    if hasattr(dataset_module, 'get_calibration_loader'):
-        calib_loader = _call_with_supported_kwargs(
-            dataset_module.get_calibration_loader,
-            **{**common_kwargs, 'batch_size': 1},
-        )
-    else:
+    if need_calibration is None:
+        need_calibration = getattr(args, 'quantize', 'none') == 'static'
+    if need_calibration and hasattr(dataset_module, 'get_calibration_loader'):
+        python_state, numpy_state, torch_state = random.getstate(), np.random.get_state(), torch.get_rng_state()
+        try:
+            calib_loader = _call_with_supported_kwargs(
+                dataset_module.get_calibration_loader,
+                **{**common_kwargs, 'batch_size': 1},
+            )
+        finally:
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)
+            torch.set_rng_state(torch_state)
+    elif need_calibration:
         calib_loader = train_loader
+    else:
+        calib_loader = None
 
     return train_loader, test_loader, calib_loader, dataset_name
 
@@ -227,7 +283,7 @@ def _select_device(args: argparse.Namespace) -> str:
 
 
 def _resolve_checkpoint_path(args: argparse.Namespace, model_name: str) -> str:
-    raw_value = args.weights_path
+    raw_value = getattr(args, 'weights_path', None) or getattr(args, 'load_model', None)
     if raw_value is None or str(raw_value).strip() == '' or str(raw_value).lower() in {'auto', 'true', 'yes', '1'}:
         return os.path.join(args.output_dir, f"{model_name}.pt")
     if str(raw_value).lower() in {'false', 'no', '0', 'none'}:
@@ -285,6 +341,16 @@ def _make_during_pruning_config(args: argparse.Namespace, config: PruningConfig)
     return replace(config, amount=per_step_amount)
 
 
+def _prepare_during_pruning(model: nn.Module, args: argparse.Namespace, config: PruningConfig):
+    epochs = [epoch for epoch in range(1, args.epochs + 1) if should_prune_epoch(epoch, config)]
+    if epochs:
+        prepare_pruning_masks(model, config)
+        print(f'Target final pruning sparsity: {config.amount * 100:.2f}% over {len(epochs)} pruning steps.')
+    elif config.enabled and config.mode == 'during':
+        print('Pruning schedule has no events within the requested training epochs.')
+    return {epoch: config.amount * (index + 1) / len(epochs) for index, epoch in enumerate(epochs)}
+
+
 def _quantize_onnx_if_requested(
     args: argparse.Namespace,
     onnx_path: str,
@@ -293,10 +359,12 @@ def _quantize_onnx_if_requested(
 ) -> str:
     if args.quantize == 'none':
         return onnx_path
+    if args.quantize not in ('static', 'dynamic'):
+        raise ValueError(f'Unsupported quantization mode: {args.quantize}')
 
     from quantization import quantize_model
 
-    quantized_path = os.path.join(args.output_dir, f"{artifact_name}_quant.onnx")
+    quantized_path = os.path.join(args.output_dir, f"{_append_suffix_once(artifact_name, '_quant')}.onnx")
     if args.quantize == 'static':
         if calib_loader is None:
             raise ValueError("--quantize static requires --dataset-file so calibration data can be loaded.")
@@ -336,7 +404,17 @@ def _convert_onnx_to_c(args: argparse.Namespace, onnx_to_use: str, test_loader=N
         return
 
     input_bin_path = os.path.join(args.output_dir, f"{dataset_name}_input.bin")
-    written_path, input_shape, input_dtype = save_one_test_sample_to_bin(test_loader, input_bin_path)
+    import onnx
+    graph = onnx.load(onnx_to_use).graph
+    initializer_names = {value.name for value in graph.initializer}
+    inputs = [value for value in graph.input if value.name not in initializer_names]
+    if len(inputs) != 1:
+        raise ValueError('Input.bin generation requires a single ONNX input; omit the dataset for multi-input C conversion.')
+    tensor_type = inputs[0].type.tensor_type
+    expected_shape = tuple(dim.dim_value for dim in tensor_type.shape.dim)
+    dtype = onnx.helper.tensor_dtype_to_np_dtype(tensor_type.elem_type)
+    written_path, input_shape, input_dtype = save_one_test_sample_to_bin(
+        test_loader, input_bin_path, dtype=dtype, expected_shape=expected_shape, input_name=inputs[0].name)
     print(
         f"Saved one test input sample to {written_path} "
         f"with shape {input_shape} and dtype {input_dtype}"
@@ -345,9 +423,15 @@ def _convert_onnx_to_c(args: argparse.Namespace, onnx_to_use: str, test_loader=N
 
 
 def _validate_args(args: argparse.Namespace) -> None:
+    _validate_numeric_args(args)
+    if args.quantize not in ('none', 'static', 'dynamic'):
+        raise ValueError('Quantization mode must be none, static, or dynamic.')
+    validate_pruning_config(_build_pruning_config(args))
+    if args.quantize == 'static' and args.act_type.lower() == 'qint8' and args.weight_type.lower() == 'quint8':
+        raise ValueError('ONNX Runtime does not support signed activations with unsigned weights.')
     if args.prune == 'during' and not args.train:
         raise ValueError("--prune during requires --train true. Use --prune after when loading existing weights.")
-    if args.epochs < 1 and not args.onnx_path:
+    if args.train and not args.onnx_path and (not isinstance(args.epochs, int) or args.epochs < 1):
         raise ValueError("--epochs must be at least 1")
     if getattr(args, 'batch_size', 1) < 1:
         raise ValueError("--batch-size must be at least 1")
@@ -373,19 +457,66 @@ def _validate_args(args: argparse.Namespace) -> None:
 # GUI Integration APIs
 # ==========================================
 
+def _with_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    values = vars(parse_args([]))
+    values.update(vars(args))
+    for name in ('train', 'classification', 'prune_bias', 'prune_finalize', 'quant_c', 'skip_eval', 'export_c'):
+        try:
+            values[name] = str2bool(values[name])
+        except argparse.ArgumentTypeError as error:
+            raise ValueError(f'{name} must be a boolean.') from error
+    values['act_type'] = values['act_type'] or 'quint8'
+    values['weight_type'] = values['weight_type'] or 'qint8'
+    values['dataset_arg'] = values['dataset_arg'] or []
+    values['prune'] = values['prune'] or 'none'
+    values['quantize'] = values['quantize'] or 'none'
+    return argparse.Namespace(**values)
+
+
+def _checkpoint_requested(args: argparse.Namespace) -> bool:
+    raw = getattr(args, 'weights_path', None) or getattr(args, 'load_model', None)
+    return not args.train or (raw is not None and str(raw).strip().lower() not in ('', 'false', 'no', '0', 'none'))
+
+
+def _validate_numeric_args(args: argparse.Namespace) -> None:
+    for name in ('batch_size', 'test_batch_size', 'seq_len'):
+        value = getattr(args, name, 1)
+        if not isinstance(value, int) or value < 1:
+            raise ValueError(f'--{name.replace("_", "-")} must be a positive integer')
+    rate = getattr(args, 'learning_rate', .001)
+    if not math.isfinite(rate) or rate < 0:
+        raise ValueError('--learning-rate must be finite and nonnegative')
+    seed = getattr(args, 'seed', 0)
+    if not isinstance(seed, int) or not 0 <= seed < 2**32:
+        raise ValueError('--seed must be an integer between 0 and 2**32 - 1')
+    for name in ('act_type', 'weight_type'):
+        if getattr(args, name, 'quint8' if name == 'act_type' else 'qint8').lower() not in ('qint8', 'quint8'):
+            raise ValueError(f'--{name.replace("_", "-")} must be qint8 or quint8')
+    dataset_options = dict(getattr(args, 'dataset_arg', []) or [])
+    if 'seq_len' in dataset_options:
+        value = dataset_options['seq_len']
+        if not isinstance(value, int) or value < 1:
+            raise ValueError('Dataset seq_len must be a positive integer')
+
 def run_training(args: argparse.Namespace) -> str:
     """Trains a PyTorch model and saves the .pt file."""
+    args = _with_defaults(args)
+    _validate_numeric_args(args)
+    if args.train and (not isinstance(args.epochs, int) or args.epochs < 1):
+        raise ValueError('--epochs must be at least 1 when training')
     _seed_everything(args)
     os.makedirs(args.output_dir, exist_ok=True)
-    device = _select_device(args)
+    device = _select_device(args) if args.train else 'cpu'
 
     # Legacy GUI backwards compatibility
-    if hasattr(args, 'load_model') and args.load_model:
+    if not args.weights_path and hasattr(args, 'load_model') and args.load_model:
         args.weights_path = args.load_model
     if not hasattr(args, 'weights_path'):
         args.weights_path = None
 
-    train_loader, test_loader, _, _ = _load_dataloaders(args)
+    train_loader = test_loader = None
+    if args.train:
+        train_loader, test_loader, _, _ = _load_dataloaders(args, need_calibration=False)
     model, _, model_name = _load_model_and_dummy_input(args, fallback_loader=test_loader)
 
     if args.classification:
@@ -400,22 +531,30 @@ def run_training(args: argparse.Namespace) -> str:
         checkpoint_path = _resolve_checkpoint_path(args, model_name)
         if not os.path.exists(checkpoint_path):
             raise FileNotFoundError(f"Weights file {checkpoint_path} does not exist.")
-        model.load_state_dict(torch.load(checkpoint_path, map_location='cpu'))
+        load_checkpoint(model, checkpoint_path)
         print(f"Loaded existing weights from {checkpoint_path}")
         return checkpoint_path
 
     print(f"Starting training with model: {args.model_file}")
     pruning_config = _build_pruning_config(args)
-    pruning_config_for_step = _make_during_pruning_config(args, pruning_config)
+    validate_pruning_config(pruning_config)
+    if _checkpoint_requested(args):
+        checkpoint_path = _resolve_checkpoint_path(args, model_name)
+        load_checkpoint(model, checkpoint_path)
+        print(f'Continuing training from {checkpoint_path}')
+    pruning_targets = _prepare_during_pruning(model, args, pruning_config)
     pruning_was_applied = False
+    base_name = _checkpoint_stem(checkpoint_path) if _checkpoint_requested(args) else model_name
 
     optimizer = optim.Adam(model.parameters(), lr=args.learning_rate)
 
     def pruning_callback(current_model: nn.Module, epoch_number: int) -> None:
         nonlocal pruning_was_applied
         if should_prune_epoch(epoch_number, pruning_config):
-            apply_pruning(current_model, pruning_config_for_step)
-            pruning_was_applied = True
+            selected = pruning_sparsity(current_model, pruning_config)[1]
+            apply_pruning_target(current_model, replace(pruning_config, amount=pruning_targets[epoch_number]),
+                                 seed=(args.seed + epoch_number) % 2**32)
+            pruning_was_applied = pruning_was_applied or selected > 0
             _print_pruning_summary(current_model, pruning_config, f"Pruning after epoch {epoch_number}")
 
     callback = pruning_callback if pruning_config.mode == 'during' else None
@@ -434,40 +573,45 @@ def run_training(args: argparse.Namespace) -> str:
         finalize_pruning(model, pruning_config)
         _print_pruning_summary(model, pruning_config, "Finalized pruning")
 
-    artifact_name = _append_suffix_once(model_name, '_pruned') if pruning_was_applied else model_name
+    artifact_name = _append_suffix_once(base_name, '_pruned') if pruning_was_applied else base_name
     output_path = os.path.join(args.output_dir, f"{artifact_name}.pt")
     
-    torch.save(model.state_dict(), output_path)
+    if not getattr(args, 'skip_eval', False):
+        metric = eval_fn(model, test_loader, device=device)
+        metric_str = f"Test accuracy: {metric * 100:.2f}%" if args.classification else f"Test MSE: {metric:.6f}"
+        print(metric_str)
+    save_checkpoint(model, output_path)
     print(f"Training complete. Saved to {output_path}")
-
-    metric = eval_fn(model, test_loader, device=device)
-    metric_str = f"Test accuracy: {metric * 100:.2f}%" if args.classification else f"Test MSE: {metric:.6f}"
-    print(metric_str)
 
     return output_path
 
 
-def run_pruning(pt_path: str, model_file: str, dataset_file: str, args: argparse.Namespace) -> str:
+def run_pruning(pt_path: str, model_file: str, dataset_file: str | None, args: argparse.Namespace) -> str:
     """Applies pruning to an existing .pt file and saves a new .pt file."""
+    args = _with_defaults(args)
+    _validate_numeric_args(args)
+    _seed_everything(args)
     args.model_file = model_file
     args.dataset_file = dataset_file
     args.weights_path = pt_path
     
     os.makedirs(args.output_dir, exist_ok=True)
 
-    _, test_loader, _, _ = _load_dataloaders(args)
+    test_loader = None
     model, _, _ = _load_model_and_dummy_input(args, fallback_loader=test_loader)
 
     print(f"Starting pruning on weights: {pt_path}")
-    model.load_state_dict(torch.load(pt_path, map_location='cpu'))
+    load_checkpoint(model, pt_path)
 
     pruning_config = _build_pruning_config(args)
     if pruning_config.mode == 'none':
         print("Warning: Pruning mode was set to 'none'. Overriding to 'after' for the pruning stage.")
         pruning_config = replace(pruning_config, mode='after')
 
-    apply_pruning(model, pruning_config)
+    apply_pruning(model, pruning_config, seed=args.seed)
     _print_pruning_summary(model, pruning_config, "Pruning applied")
+    if not pruning_config.enabled or pruning_sparsity(model, pruning_config)[1] == 0:
+        return str(pt_path)
 
     if pruning_config.finalize:
         finalize_pruning(model, pruning_config)
@@ -477,13 +621,16 @@ def run_pruning(pt_path: str, model_file: str, dataset_file: str, args: argparse
     artifact_name = _append_suffix_once(checkpoint_stem, '_pruned')
     output_path = os.path.join(args.output_dir, f"{artifact_name}.pt")
     
-    torch.save(model.state_dict(), output_path)
+    save_checkpoint(model, output_path)
     print(f"Pruning complete. Saved to {output_path}")
     return output_path
 
 
 def run_export_onnx(pt_path: str, model_file: str, dataset_file: str, args: argparse.Namespace) -> str:
     """Converts a trained/pruned .pt model into ONNX format."""
+    args = _with_defaults(args)
+    _validate_numeric_args(args)
+    _seed_everything(args)
     args.model_file = model_file
     args.dataset_file = dataset_file
     args.weights_path = pt_path
@@ -491,14 +638,13 @@ def run_export_onnx(pt_path: str, model_file: str, dataset_file: str, args: argp
     os.makedirs(args.output_dir, exist_ok=True)
     device = _select_device(args)
 
-    test_loader = None
-    if dataset_file:
-        _, test_loader, _, _ = _load_dataloaders(args)
-
-    model, dummy_input, _ = _load_model_and_dummy_input(args, fallback_loader=test_loader)
+    model, dummy_input, _ = _load_model_and_dummy_input(args)
+    if dummy_input is None and dataset_file:
+        _, test_loader, _, _ = _load_dataloaders(args, need_calibration=False)
+        dummy_input = _first_input_batch(test_loader)
     
     print(f"Exporting {pt_path} to ONNX format...")
-    model.load_state_dict(torch.load(pt_path, map_location='cpu'))
+    load_checkpoint(model, pt_path)
     model = replace_lstm_with_linear(model).to(device)
 
     if dummy_input is None:
@@ -514,6 +660,11 @@ def run_export_onnx(pt_path: str, model_file: str, dataset_file: str, args: argp
 
 def run_quantization(onnx_path: str, quant_type: str, dataset_file: str, args: argparse.Namespace) -> str:
     """Quantizes an ONNX model to either static or dynamic int8 format."""
+    args = _with_defaults(args)
+    _validate_numeric_args(args)
+    _seed_everything(args)
+    if quant_type not in ('none', 'static', 'dynamic'):
+        raise ValueError(f'Unsupported quantization mode: {quant_type}')
     args.onnx_path = onnx_path
     args.quantize = quant_type
     args.dataset_file = dataset_file
@@ -525,7 +676,7 @@ def run_quantization(onnx_path: str, quant_type: str, dataset_file: str, args: a
     if quant_type == 'static':
         if not dataset_file:
             raise ValueError("--quantize static requires a dataset file for calibration data.")
-        _, _, calib_loader, _ = _load_dataloaders(args)
+        _, _, calib_loader, _ = _load_dataloaders(args, need_calibration=True)
 
     artifact_name = _checkpoint_stem(onnx_path)
     if artifact_name.endswith('_quant'):
@@ -539,6 +690,9 @@ def run_build(c_path, model_name, input_path):
 
 def run_convert_c(onnx_path: str, model_file: str | None, dataset_file: str | None, args: argparse.Namespace) -> dict[str, str | None]:
     """Converts an ONNX representation into C code utilizing onnx2c."""
+    args = _with_defaults(args)
+    _validate_numeric_args(args)
+    _seed_everything(args)
     args.onnx_path = onnx_path
     args.model_file = model_file
     args.dataset_file = dataset_file
@@ -549,7 +703,7 @@ def run_convert_c(onnx_path: str, model_file: str | None, dataset_file: str | No
     test_loader = None
     dataset_name = None
     if dataset_file:
-        _, test_loader, _, dataset_name = _load_dataloaders(args)
+        _, test_loader, _, dataset_name = _load_dataloaders(args, need_calibration=False)
 
     input_bin_path =_convert_onnx_to_c(args, onnx_path, test_loader=test_loader, dataset_name=dataset_name)
 
@@ -572,11 +726,12 @@ def run_pipeline(args: argparse.Namespace) -> None:
     Executes the entire end-to-end pipeline at once. 
     This is used by the legacy CLI and the original single-page GUI worker.
     """
+    args = _with_defaults(args)
     _validate_args(args)
     _seed_everything(args)
     os.makedirs(args.output_dir, exist_ok=True)
 
-    device = _select_device(args)
+    device = _select_device(args) if not args.onnx_path else 'cpu'
 
     train_loader = test_loader = calib_loader = None
     dataset_name = None
@@ -614,7 +769,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
     loaded_checkpoint_stem = None
     pruning_was_applied = False
     
-    if not args.train or getattr(args, 'weights_path', None) or getattr(args, 'load_model', None):
+    if _checkpoint_requested(args):
         target_path = _resolve_checkpoint_path(args, model_name)
         if target_path:
             if not os.path.exists(target_path):
@@ -622,26 +777,27 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     f"Weights file {target_path} does not exist. "
                     "Train the model first, pass --weights-path"
                 )
-            state_dict = torch.load(target_path, map_location='cpu')
             try:
-                model.load_state_dict(state_dict)
+                load_checkpoint(model, target_path)
             except RuntimeError as e:
                 raise RuntimeError(
                     f"Error loading state dict from {target_path}: {e}\n"
-                    "If this checkpoint was saved with --prune-finalize false, save/load a finalized checkpoint instead."
+                    "Check that the checkpoint and model configuration have matching parameter shapes."
                 ) from e
             loaded_checkpoint_stem = _checkpoint_stem(target_path)
             print(f"Loaded model weights from {target_path}")
         
     if args.train:
         optimizer = optim.Adam(model.parameters(), lr=args.learning_rate)
-        pruning_config_for_step = _make_during_pruning_config(args, pruning_config)
+        pruning_targets = _prepare_during_pruning(model, args, pruning_config)
 
         def pruning_callback(current_model: nn.Module, epoch_number: int) -> None:
             nonlocal pruning_was_applied
             if should_prune_epoch(epoch_number, pruning_config):
-                apply_pruning(current_model, pruning_config_for_step)
-                pruning_was_applied = True
+                selected = pruning_sparsity(current_model, pruning_config)[1]
+                apply_pruning_target(current_model, replace(pruning_config, amount=pruning_targets[epoch_number]),
+                                     seed=(args.seed + epoch_number) % 2**32)
+                pruning_was_applied = pruning_was_applied or selected > 0
                 _print_pruning_summary(current_model, pruning_config, f"Pruning after epoch {epoch_number}")
 
         callback = pruning_callback if pruning_config.mode == 'during' else None
@@ -657,37 +813,32 @@ def run_pipeline(args: argparse.Namespace) -> None:
         )
 
     if pruning_config.mode == 'after':
-        apply_pruning(model, pruning_config)
-        pruning_was_applied = pruning_config.enabled
+        apply_pruning(model, pruning_config, seed=args.seed)
+        pruning_was_applied = pruning_config.enabled and pruning_sparsity(model, pruning_config)[1] > 0
         _print_pruning_summary(model, pruning_config, "Pruning after training/loading")
 
     if pruning_was_applied and pruning_config.finalize:
         finalize_pruning(model, pruning_config)
         _print_pruning_summary(model, pruning_config, "Finalized pruning")
     elif pruning_was_applied:
-        print(
-            "Warning: --prune-finalize false leaves pruning masks/re-parameterisations in the state_dict. "
-            "A fresh model may not load that checkpoint unless the same pruning hooks are recreated."
-        )
+        print('Pruning masks remain active; checkpoint loading restores them automatically.')
 
     base_artifact_stem = loaded_checkpoint_stem or model_name
     artifact_name = _append_suffix_once(base_artifact_stem, '_pruned') if pruning_was_applied else base_artifact_stem
 
-    if args.train or pruning_was_applied:
-        final_weights_path = os.path.join(args.output_dir, f"{artifact_name}.pt")
-        torch.save(model.state_dict(), final_weights_path)
-        print(f"Saved PyTorch weights to {final_weights_path}")
-
     if args.skip_eval:
-        print("Skipping evaluate_classification/evaluate_regression (--skip-eval): "
-              "this model's forward() doesn't take a single tensor the way "
-              "evaluate_*() assumes (e.g. a multi-input KV-cache decode-step model).")
+        print('Skipping evaluation (--skip-eval).')
     else:
         metric = eval_fn(model, test_loader, device=device)
         if args.classification:
             print(f"Test accuracy: {metric * 100:.2f}%")
         else:
             print(f"Test mean squared error: {metric:.6f}")
+
+    if args.train or pruning_was_applied:
+        final_weights_path = os.path.join(args.output_dir, f"{artifact_name}.pt")
+        save_checkpoint(model, final_weights_path)
+        print(f"Saved PyTorch weights to {final_weights_path}")
 
     model = replace_lstm_with_linear(model).to(device)
 
@@ -725,7 +876,7 @@ def _parse_dataset_arg(value: str) -> tuple[str, object]:
     return key.strip(), parsed
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train, evaluate, quantise and convert models.")
 
     # Custom model/dataset selection.
@@ -787,8 +938,8 @@ def parse_args() -> argparse.Namespace:
                         help='Convert the selected ONNX model to C using onnx2c.')
     parser.add_argument('--quant-c', type=str2bool, default=True,
                         help='Whether to request quantized helper generation in onnx2c.')
-    parser.add_argument('--act-type', type=str, default='quint8', help='Activation quantization type.')
-    parser.add_argument('--weight-type', type=str, default='qint8', help='Weight quantization type.')
+    parser.add_argument('--act-type', type=str.lower, choices=['qint8', 'quint8'], default='quint8', help='Static activation quantization type.')
+    parser.add_argument('--weight-type', type=str.lower, choices=['qint8', 'quint8'], default='qint8', help='Weight quantization type.')
     parser.add_argument('--onnx-path', type=str, default=None,
                         help='Path to an already exported ONNX model. If set, skip PyTorch model loading, training, evaluation, and ONNX export.')
     parser.add_argument('--c-output-path', type=str, default=None,
@@ -802,7 +953,7 @@ def parse_args() -> argparse.Namespace:
                              'multi-input KV-cache decode-step model, which takes '
                              '(token_id, pos, *past_kv) and has no single-batch "accuracy".')
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:

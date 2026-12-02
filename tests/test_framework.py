@@ -62,7 +62,7 @@ class WorkflowTests(unittest.TestCase):
             return []
         module = SimpleNamespace(get_dataloaders=loaders, get_calibration_loader=calibration)
         args = cli_args('--model-file', 'models/lstm.py', '--dataset-file', 'datasets/sine.py',
-                        '--data-path', '/dataset', '--dataset-arg', 'total_length=100')
+                        '--data-path', '/dataset', '--dataset-arg', 'total_length=100', '--quantize', 'static')
         with patch.object(main, '_load_module_from_file', return_value=module):
             main._load_dataloaders(args)
         self.assertEqual(calls, [('train', '/dataset', 100), ('calib', '/dataset', 100, 1)])

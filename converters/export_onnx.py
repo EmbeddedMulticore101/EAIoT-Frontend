@@ -1,5 +1,8 @@
 import torch
 import onnx
+import os
+from pathlib import Path
+import tempfile
 from onnxsim import simplify
 
 def export_to_onnx(model: torch.nn.Module, dummy_input: torch.Tensor, output_path: str,
@@ -19,7 +22,21 @@ def export_to_onnx(model: torch.nn.Module, dummy_input: torch.Tensor, output_pat
     simplify_model: bool
         If ``True``, run the ONNX simplifier on the exported graph.
     """
-    model.eval()
+    destination = Path(output_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    training_modes = [(module, module.training) for module in model.modules()]
+    try:
+        model.eval()
+        with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+            temporary_path = os.path.join(directory, 'export.onnx')
+            _export(model, dummy_input, temporary_path, opset_version, simplify_model)
+            os.replace(temporary_path, destination)
+    finally:
+        for module, training in training_modes:
+            module.training = training
+
+
+def _export(model, dummy_input, output_path, opset_version, simplify_model):
     with torch.no_grad():
         torch.onnx.export(
             model,
@@ -38,10 +55,5 @@ def export_to_onnx(model: torch.nn.Module, dummy_input: torch.Tensor, output_pat
         onnx_model, valid = simplify(onnx_model, dynamic_input_shape=False, skip_fuse_bn=True)
         if not valid:
             raise RuntimeError('ONNX simplification failed numerical validation.')
-        for n in onnx_model.graph.node:
-            if n.op_type == "Reshape":
-                for a in n.attribute:
-                    if a.name == "allowzero":
-                        a.i = 0   # zero in shape means "copy input dimension"
-        onnx.checker.check_model(onnx_model)
         onnx.save(onnx_model, output_path)
+    onnx.checker.check_model(onnx.load(output_path), full_check=True)

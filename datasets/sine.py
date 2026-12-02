@@ -32,6 +32,10 @@ class SineWaveDataset(Dataset):
     """
     def __init__(self, seq_len: int = 12, total_length: int = 2000, noise_std: float = 0.0) -> None:
         super().__init__()
+        if seq_len < 1 or total_length <= seq_len:
+            raise ValueError('Sine data requires 0 < seq_len < total_length.')
+        if not math.isfinite(noise_std) or noise_std < 0:
+            raise ValueError('noise_std must be finite and nonnegative.')
         self.seq_len = seq_len
         self.total_length = total_length
         self.noise_std = noise_std
@@ -54,21 +58,26 @@ class SineWaveDataset(Dataset):
 
 def get_dataloaders(seq_len: int = 12, total_length: int = 2400000, train_ratio: float = 0.8,
                     batch_size: int = 16, noise_std: float = 0.05, shuffle: bool = True,
-                    num_workers: int = 0) -> Tuple[DataLoader, DataLoader]:
+                    num_workers: int = 0, train_batch_size: int | None = None,
+                    test_batch_size: int | None = None) -> Tuple[DataLoader, DataLoader]:
     """Return training and testing dataloaders for the sine wave dataset.
 
     The time series is split into a training and testing portion
     according to ``train_ratio``.
     """
     dataset = SineWaveDataset(seq_len=seq_len, total_length=total_length, noise_std=noise_std)
+    if not 0 < train_ratio < 1:
+        raise ValueError('train_ratio must be between zero and one.')
     n_train = int(len(dataset) * train_ratio)
     n_test = len(dataset) - n_train
     train_dataset, test_dataset = torch.utils.data.random_split(dataset, [n_train, n_test])
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=shuffle, num_workers=num_workers)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    if min(n_train, n_test) < 1:
+        raise ValueError('Both sine data splits must contain at least one sample.')
+    train_loader = DataLoader(train_dataset, batch_size=train_batch_size if train_batch_size is not None else batch_size, shuffle=shuffle, num_workers=num_workers)
+    test_loader = DataLoader(test_dataset, batch_size=test_batch_size if test_batch_size is not None else batch_size, shuffle=False, num_workers=num_workers)
     return train_loader, test_loader
 
-def get_calibration_loader(seq_len: int = 12, total_length: int = 2400000, num_samples: int = 200000,
+def get_calibration_loader(seq_len: int = 12, total_length: int = 2400000, num_samples: int = 200,
                            batch_size: int = 1, noise_std: float = 0.05, num_workers: int = 0) -> DataLoader:
     """Return a calibration loader for static quantisation.
 
@@ -76,6 +85,9 @@ def get_calibration_loader(seq_len: int = 12, total_length: int = 2400000, num_s
     calibration only uses input sequences and ignores targets.
     """
     dataset = SineWaveDataset(seq_len=seq_len, total_length=total_length, noise_std=noise_std)
-    subset = torch.utils.data.Subset(dataset, range(min(num_samples, len(dataset))))
+    if num_samples < 1:
+        raise ValueError('num_samples must be positive.')
+    indices = torch.linspace(0, len(dataset) - 1, min(num_samples, len(dataset))).long().tolist()
+    subset = torch.utils.data.Subset(dataset, indices)
     loader = DataLoader(subset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
     return loader

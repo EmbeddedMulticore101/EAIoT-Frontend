@@ -94,6 +94,13 @@ class CustomLinearLSTM(nn.Module):
                 self.cells.append(CustomLinearLSTMCell(layer_input_size, hidden_size, bias, proj_size))
 
     def forward(self, x: torch.Tensor, hidden: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        unbatched = x.dim() == 2
+        if unbatched:
+            x = x.unsqueeze(0 if self.batch_first else 1)
+            if hidden is not None:
+                hidden = (hidden[0].unsqueeze(1), hidden[1].unsqueeze(1))
+        if x.dim() != 3:
+            raise ValueError('LSTM input must have rank 2 or 3.')
         if self.batch_first:
             x = x.transpose(0, 1)
         seq_len, batch_size, _ = x.size()
@@ -138,25 +145,30 @@ class CustomLinearLSTM(nn.Module):
         c_n = torch.stack(c_n, dim=0)
         if self.batch_first:
             current_input = current_input.transpose(0, 1)
+        if unbatched:
+            current_input = current_input.squeeze(0 if self.batch_first else 1)
+            h_n, c_n = h_n.squeeze(1), c_n.squeeze(1)
         return current_input, (h_n, c_n)
 
     def load_from_pytorch_lstm(self, pt_lstm: nn.LSTM) -> None:
         """Copy weights and biases from a standard ``nn.LSTM`` into this module."""
-        state_dict = pt_lstm.state_dict()
+        def effective(name):
+            original = getattr(pt_lstm, name + '_orig', None)
+            return original * getattr(pt_lstm, name + '_mask') if original is not None else getattr(pt_lstm, name)
         with torch.no_grad():
             for layer in range(self.num_layers):
                 for direction in range(self.num_directions):
                     suffix = "_reverse" if direction == 1 else ""
                     cell_idx = layer * self.num_directions + direction
                     cell = self.cells[cell_idx]
-                    cell.linear_ih.weight.copy_(state_dict[f'weight_ih_l{layer}{suffix}'])
+                    cell.linear_ih.weight.copy_(effective(f'weight_ih_l{layer}{suffix}'))
                     if self.bias:
-                        cell.linear_ih.bias.copy_(state_dict[f'bias_ih_l{layer}{suffix}'])
-                    cell.linear_hh.weight.copy_(state_dict[f'weight_hh_l{layer}{suffix}'])
+                        cell.linear_ih.bias.copy_(effective(f'bias_ih_l{layer}{suffix}'))
+                    cell.linear_hh.weight.copy_(effective(f'weight_hh_l{layer}{suffix}'))
                     if self.bias:
-                        cell.linear_hh.bias.copy_(state_dict[f'bias_hh_l{layer}{suffix}'])
+                        cell.linear_hh.bias.copy_(effective(f'bias_hh_l{layer}{suffix}'))
                     if self.proj_size > 0:
-                        cell.linear_hr.weight.copy_(state_dict[f'weight_hr_l{layer}{suffix}'])
+                        cell.linear_hr.weight.copy_(effective(f'weight_hr_l{layer}{suffix}'))
 
 
 def replace_lstm_with_linear(model: nn.Module) -> nn.Module:
@@ -178,22 +190,26 @@ def replace_lstm_with_linear(model: nn.Module) -> nn.Module:
         The original model with LSTM layers replaced.  The operation is
         performed in place, so the return value is provided for convenience.
     """
+    if isinstance(model, nn.LSTM):
+        replacement = CustomLinearLSTM(
+            model.input_size, model.hidden_size, model.num_layers, model.bias,
+            model.batch_first, model.dropout, model.bidirectional, model.proj_size)
+        replacement.to(device=model.weight_ih_l0.device, dtype=model.weight_ih_l0.dtype)
+        replacement.load_from_pytorch_lstm(model)
+        def source_parameter(name):
+            return getattr(model, name + '_orig', getattr(model, name))
+        for layer in range(model.num_layers):
+            for direction in range(replacement.num_directions):
+                suffix = '_reverse' if direction else ''
+                cell = replacement.cells[layer * replacement.num_directions + direction]
+                for prefix, linear in [('ih', cell.linear_ih), ('hh', cell.linear_hh)]:
+                    linear.weight.requires_grad_(source_parameter(f'weight_{prefix}_l{layer}{suffix}').requires_grad)
+                    if model.bias:
+                        linear.bias.requires_grad_(source_parameter(f'bias_{prefix}_l{layer}{suffix}').requires_grad)
+                if model.proj_size:
+                    cell.linear_hr.weight.requires_grad_(source_parameter(f'weight_hr_l{layer}{suffix}').requires_grad)
+        replacement.train(model.training)
+        return replacement
     for name, module in model.named_children():
-        if isinstance(module, nn.LSTM):
-            replacement = CustomLinearLSTM(
-                input_size=module.input_size,
-                hidden_size=module.hidden_size,
-                num_layers=module.num_layers,
-                bias=module.bias,
-                batch_first=module.batch_first,
-                dropout=module.dropout,
-                bidirectional=module.bidirectional,
-                proj_size=module.proj_size,
-            )
-            replacement.to(device=module.weight_ih_l0.device, dtype=module.weight_ih_l0.dtype)
-            replacement.load_from_pytorch_lstm(module)
-            replacement.train(module.training)
-            setattr(model, name, replacement)
-        else:
-            replace_lstm_with_linear(module)
+        setattr(model, name, replace_lstm_with_linear(module))
     return model
